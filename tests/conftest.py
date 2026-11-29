@@ -12,21 +12,37 @@ FIXTURES_DIR = Path(__file__).parent / "fixtures"
 FAKE_HOME_SRC = FIXTURES_DIR / "fake_home"
 FAKE_HOME_MANIFEST = FIXTURES_DIR / "fake_home_manifest.json"
 
-# Files that hold private material get owner-only permissions, as on a real machine.
-_PRIVATE_FILES = (".ssh/id_ed25519", ".ssh/id_rsa_deploy")
-
 
 @dataclass(frozen=True, slots=True)
 class PlantedSecret:
     path: str
-    kind: str
+    type: str
+    risk: str
     value: str
     encoding: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class PlantedIdentifier:
+    """A FAKE- value that is not a secret (e.g. an AWS access key ID)."""
+
+    path: str
+    value: str
+
+
+def _manifest() -> dict[str, list[dict[str, str]]]:
+    data: dict[str, list[dict[str, str]]] = json.loads(
+        FAKE_HOME_MANIFEST.read_text(encoding="utf-8")
+    )
+    return data
+
+
 def load_manifest() -> list[PlantedSecret]:
-    data = json.loads(FAKE_HOME_MANIFEST.read_text(encoding="utf-8"))
-    return [PlantedSecret(**entry) for entry in data["secrets"]]
+    return [PlantedSecret(**entry) for entry in _manifest()["secrets"]]
+
+
+def load_identifiers() -> list[PlantedIdentifier]:
+    return [PlantedIdentifier(**entry) for entry in _manifest()["identifiers"]]
 
 
 @pytest.fixture(autouse=True)
@@ -52,14 +68,23 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def fake_home(tmp_path: Path) -> Path:
-    """A writable copy of tests/fixtures/fake_home."""
+    """A writable copy of tests/fixtures/fake_home with owner-only permissions.
+
+    Fixed permissions keep expected risk levels independent of the checkout's umask.
+    """
     home = tmp_path / "home"
     shutil.copytree(FAKE_HOME_SRC, home)
-    for rel in _PRIVATE_FILES:
-        (home / rel).chmod(0o600)
-    return home
+    for path in home.rglob("*"):
+        path.chmod(0o700 if path.is_dir() else 0o600)
+    home.chmod(0o700)
+    return home.resolve()
 
 
 @pytest.fixture
 def planted_secrets() -> list[PlantedSecret]:
     return load_manifest()
+
+
+@pytest.fixture
+def planted_identifiers() -> list[PlantedIdentifier]:
+    return load_identifiers()
