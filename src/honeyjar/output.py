@@ -48,9 +48,13 @@ def render_table(
     shown = visible(result, min_risk)
     if shown:
         table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
-        for column in ("Source", "Risk", "Type", "Location", "Preview", "Fingerprint", "Reason"):
-            wraps = column in {"Type", "Location", "Reason"}
-            table.add_column(column, no_wrap=not wraps, overflow="fold" if wraps else "ellipsis")
+        table.add_column("Source", no_wrap=True)
+        table.add_column("Risk", no_wrap=True)
+        table.add_column("Type")
+        table.add_column("Location", overflow="fold")
+        table.add_column("Secret", no_wrap=True)
+        # Only Reason flexes, so the other columns keep their natural width.
+        table.add_column("Reason", ratio=1, min_width=16)
         for index, (source, group) in enumerate(groupby(shown, key=lambda f: f.source)):
             if index:
                 table.add_section()
@@ -60,8 +64,7 @@ def render_table(
                     Text(finding.risk.value, style=RISK_STYLES[finding.risk]),
                     Text(finding.credential_type),
                     Text(finding.location(result.home)),
-                    Text(finding.preview),
-                    Text(finding.fingerprint, style="dim"),
+                    _secret_cell(finding),
                     Text(finding.reason),
                 )
         console.print(table)
@@ -77,6 +80,12 @@ def render_table(
         for issue in result.issues:
             where = f"{display_path(issue.path, result.home)}: " if issue.path else ""
             console.print(Text(f"  {where}{issue.message}"))
+
+
+def _secret_cell(finding: Finding) -> Text:
+    """Preview plus the fingerprint digest (the algorithm prefix is in JSON output)."""
+    digest = finding.fingerprint.split(":", 1)[-1]
+    return Text.assemble(finding.preview, " ", (digest, "dim"))
 
 
 def to_json(result: ScanResult, *, min_risk: Risk) -> dict[str, Any]:
