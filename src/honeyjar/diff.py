@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from honeyjar.models import Risk
-from honeyjar.snapshots import Snapshot, SnapshotFinding
+from honeyjar.snapshots import KeyMismatchError, Snapshot, SnapshotFinding
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +56,13 @@ def compare(before: Snapshot, after: Snapshot) -> SnapshotDiff:
     """Classify each fingerprint as fixed, new, risk changed or unchanged.
 
     The same secret in several files counts once, at its highest risk.
+    Raises KeyMismatchError if the snapshots used different fingerprint keys.
     """
+    if before.key_id != after.key_id:
+        raise KeyMismatchError(
+            f"snapshots {before.id} and {after.id} were made with different fingerprint "
+            "keys, so their fingerprints cannot be matched"
+        )
     old, new = _by_fingerprint(before.findings), _by_fingerprint(after.findings)
     buckets: dict[str, list[Change]] = {"fixed": [], "new": [], "changed": [], "same": []}
     for fp in old.keys() | new.keys():

@@ -11,8 +11,7 @@ from honeyjar.detectors.base import ScanContext
 from honeyjar.detectors.docker import DockerDetector
 from honeyjar.detectors.kube import KubeDetector
 from honeyjar.detectors.ssh import Protection, SshDetector, protection
-from honeyjar.redact import fingerprint
-from tests.helpers import pem, run, summary, write_files
+from tests.helpers import fp, pem, run, summary, write_files
 
 
 def _openssh_body(cipher: bytes) -> str:
@@ -39,8 +38,8 @@ def test_docker_auths(tmp_path: Path) -> None:
         ("docker registry credential", "critical", 10),
         ("docker identity token", "critical", 13),
     ]
-    assert report.findings[0].fingerprint == fingerprint("FAKE-docker-0001")
-    assert report.findings[1].fingerprint == fingerprint("FAKE-not-base64!")
+    assert report.findings[0].fingerprint == fp(tmp_path, "FAKE-docker-0001")
+    assert report.findings[1].fingerprint == fp(tmp_path, "FAKE-not-base64!")
     assert "credential helper" in report.notes[0].message
 
 
@@ -121,7 +120,7 @@ def test_ssh_keys_in_ssh_dir(tmp_path: Path) -> None:
         ("ssh private key", "low", 1),
         ("ssh private key", "low", 1),
     ]
-    assert report.findings[1].fingerprint == fingerprint(encrypted)
+    assert report.findings[1].fingerprint == fp(tmp_path, encrypted)
     assert report.files == 5
 
 
@@ -146,9 +145,9 @@ def test_ssh_identity_files_from_config(tmp_path: Path) -> None:
     write_files(tmp_path / "outside", {"key": pem("", "FAKE-outside-0003")})
     report = SshDetector().scan(ScanContext.create(home))
     fingerprints = {f.fingerprint for f in report.findings}
-    assert fingerprint("FAKE-pkcs8-body-0001") in fingerprints
-    assert fingerprint("FAKE-ec-body-0002") in fingerprints
-    assert fingerprint("FAKE-outside-0003") not in fingerprints
+    assert fp(home, "FAKE-pkcs8-body-0001") in fingerprints
+    assert fp(home, "FAKE-ec-body-0002") in fingerprints
+    assert fp(home, "FAKE-outside-0003") not in fingerprints
     assert len(report.findings) == 3
 
 

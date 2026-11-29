@@ -14,6 +14,7 @@ from honeyjar.files import UnsafePathError, ensure_private_dir, write_private
 from honeyjar.models import Risk
 from honeyjar.scanner import run_scan
 from honeyjar.snapshots import (
+    KeyMismatchError,
     Snapshot,
     SnapshotError,
     SnapshotFinding,
@@ -118,7 +119,8 @@ def test_snapshot_holds_metadata_only(
     text = path.read_text()
     data = json.loads(text)
     assert set(data) == {
-        "schema_version", "id", "created_at", "honeyjar_version", "score", "grade", "findings",
+        "schema_version", "id", "created_at", "honeyjar_version", "score", "grade", "key_id",
+        "findings",
     }  # fmt: skip
     for finding in data["findings"]:
         assert set(finding) == {"source", "credential_type", "risk", "path", "fingerprint"}
@@ -163,7 +165,8 @@ def test_load_all_orders_and_skips_bad_files(tmp_path: Path) -> None:
     directory = snapshot_dir(tmp_path)
     (directory / "broken.json").write_text("{not json")
     (directory / "wrong.json").write_text('{"schema_version": 99}')
-    (directory / "partial.json").write_text('{"schema_version": 1, "id": "x"}')
+    (directory / "partial.json").write_text('{"schema_version": 2, "id": "x"}')
+    (directory / "old.json").write_text('{"schema_version": 1, "id": "y"}')
     (directory / "dir.json").mkdir()
     (directory / "notes.txt").write_text("ignored")
     snapshots, warnings = load_all(tmp_path)
@@ -171,6 +174,8 @@ def test_load_all_orders_and_skips_bad_files(tmp_path: Path) -> None:
     assert sorted(warnings) == [
         "broken.json: skipped (JSONDecodeError)",
         "dir.json: skipped (not a regular file)",
+        "old.json: skipped (schema_version 1 uses unkeyed fingerprints that cannot be "
+        "compared; save a new snapshot)",
         "partial.json: skipped (invalid snapshot (KeyError))",
         "wrong.json: skipped (unsupported schema_version 99)",
     ]
@@ -206,8 +211,15 @@ def _f(fp: str, risk: Risk, path: str = "~/.npmrc", source: str = "npm") -> Snap
     return SnapshotFinding(source, "npm auth token", risk, path, fp)
 
 
-def _snap(snapshot_id: str, findings: list[SnapshotFinding], score: int = 50) -> Snapshot:
-    return Snapshot(snapshot_id, T0, __version__, score, "F", tuple(findings))
+def _snap(
+    snapshot_id: str, findings: list[SnapshotFinding], score: int = 50, key_id: str = "k1"
+) -> Snapshot:
+    return Snapshot(snapshot_id, T0, __version__, score, "F", tuple(findings), key_id)
+
+
+def test_diff_refuses_different_keys() -> None:
+    with pytest.raises(KeyMismatchError, match="different fingerprint keys"):
+        compare(_snap("a", []), _snap("b", [], key_id="k2"))
 
 
 def test_diff_categories() -> None:

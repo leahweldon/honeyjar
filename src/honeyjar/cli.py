@@ -19,6 +19,7 @@ from honeyjar.diff import SnapshotDiff, compare
 from honeyjar.discovery import DEFAULT_MAX_DEPTH, DiscoveryLimits
 from honeyjar.files import write_private
 from honeyjar.html_report import render_html
+from honeyjar.keys import FingerprintKeyError, key_path, load_or_create_key
 from honeyjar.models import PathView, Risk, ScanResult, home_label
 from honeyjar.output import render_json, render_table
 from honeyjar.report import LOCATIONS_WARNING, build_report, render_markdown, render_terminal
@@ -116,12 +117,24 @@ MaxDepthOption = Annotated[
 
 
 def _scan(home: Path | None, roots: list[Path] | None, max_depth: int) -> ScanResult:
+    resolved = resolve_home(home)
+    try:
+        key, created = load_or_create_key(resolved)
+    except FingerprintKeyError as exc:
+        raise _fail(f"fingerprint key: {exc}") from None
     ctx = ScanContext.create(
-        resolve_home(home),
+        resolved,
         roots=roots,
         limits=DiscoveryLimits(max_depth=max_depth),
         typed_home=home,
+        key=key,
     )
+    if created:
+        shown = PathView(resolved, ctx.real_home).show(key_path(resolved))
+        err_console.print(
+            f"Created fingerprint key {escape(shown)} (owner-only). Keep it private; "
+            "fingerprints on this machine depend on it."
+        )
     return run_scan(ctx)
 
 
@@ -203,6 +216,18 @@ def _list_snapshots(found: list[snapshots.Snapshot], location: str) -> None:
 
 
 def _select_diff(
+    found: list[snapshots.Snapshot], compare_flag: bool, ids: list[str], warnings: list[str]
+) -> SnapshotDiff | None:
+    try:
+        return _pick_diff(found, compare_flag, ids)
+    except snapshots.KeyMismatchError as exc:
+        if compare_flag:
+            raise _fail(str(exc)) from None
+        warnings.append(f"no before/after comparison: {exc}")
+        return None
+
+
+def _pick_diff(
     found: list[snapshots.Snapshot], compare_flag: bool, ids: list[str]
 ) -> SnapshotDiff | None:
     if ids and not compare_flag:
@@ -270,13 +295,14 @@ def report(
         for warning in warnings:
             err_console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
         return
-    diff = _select_diff(found, compare_flag, snapshot_ids or [])
+    extra: list[str] = [f"snapshot {w}" for w in warnings]
+    diff = _select_diff(found, compare_flag, snapshot_ids or [], extra)
     result = _scan(home, roots, max_depth)
     built = build_report(
         result,
         source_titles(),
         diff=diff,
-        extra_warnings=tuple(f"snapshot {w}" for w in warnings),
+        extra_warnings=tuple(extra),
     )
     if output_format is ReportFormat.MARKDOWN:
         sys.stdout.write(render_markdown(built))

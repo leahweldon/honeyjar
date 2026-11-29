@@ -29,7 +29,8 @@ LOCATIONS_WARNING = (
 )
 REDACTION_NOTE = (
     "Secrets are redacted: each shows at most its first 4 characters and a fingerprint "
-    "(the start of a SHA-256 digest)."
+    "(the start of an HMAC-SHA256 keyed with a random key that never leaves this machine, "
+    "so fingerprints cannot be used to test guessed values elsewhere)."
 )
 
 

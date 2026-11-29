@@ -13,7 +13,8 @@ from rich.text import Text
 
 from honeyjar.models import Finding, Risk, ScanResult
 
-JSON_SCHEMA_VERSION = 1
+# 2: fingerprints are keyed (hmac-sha256:...) instead of plain sha256.
+JSON_SCHEMA_VERSION = 2
 
 RISK_STYLES = {
     Risk.CRITICAL: "bold red",

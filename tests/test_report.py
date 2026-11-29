@@ -264,8 +264,17 @@ def test_scan_save_refuses_symlinked_dir(fake_home: Path, tmp_path: Path) -> Non
     (fake_home / ".honeyjar").symlink_to(elsewhere)
     result = _cli("scan", "--home", str(fake_home), "--save")
     assert result.exit_code == 2
-    assert "could not save snapshot" in result.stderr
+    assert "fingerprint key: cannot use .honeyjar" in result.stderr
+    assert "symlink" in result.stderr
     assert list(elsewhere.iterdir()) == []
+
+
+def test_scan_save_failure_exits_2(fake_home: Path) -> None:
+    (fake_home / ".honeyjar").mkdir()
+    (fake_home / ".honeyjar/snapshots").write_text("not a directory")
+    result = _cli("scan", "--home", str(fake_home), "--save")
+    assert result.exit_code == 2
+    assert "could not save snapshot" in result.stderr
 
 
 def test_report_list(home_in_real_home: Path) -> None:
