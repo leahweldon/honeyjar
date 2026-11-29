@@ -51,7 +51,7 @@ def test_mac_put_sends_secret_on_stdin_only(recorder: Recorder, tmp_path: Path) 
     store = MacKeychain(tmp_path / "test.keychain-db")
     store.put("20261129T120000Z", SECRET)
     [(argv, stdin)] = recorder.calls
-    assert argv == ["security", "-i"]
+    assert argv == [keychain.SECURITY, "-i"]
     assert stdin is not None
     assert SECRET.hex() in stdin
     assert stdin.endswith(f" {tmp_path / 'test.keychain-db'}\n")

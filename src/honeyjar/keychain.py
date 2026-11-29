@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Protocol
 
 SERVICE = "honeyjar-backup"
+#: Absolute path, so a `security` earlier on PATH cannot intercept the key.
+SECURITY = "/usr/bin/security"
 LABEL = "honeyjar-backup-key"
 _TIMEOUT = 30
 _NOT_FOUND_MAC = 44
@@ -66,7 +68,7 @@ class MacKeychain:
         return [str(self.keychain)] if self.keychain else []
 
     def available(self) -> bool:
-        return sys.platform == "darwin" and shutil.which("security") is not None
+        return sys.platform == "darwin" and shutil.which(SECURITY) is not None
 
     def put(self, account: str, secret: bytes) -> None:
         tokens = ["add-generic-password", "-U", "-s", SERVICE, "-a", account, "-l", LABEL,
@@ -74,12 +76,12 @@ class MacKeychain:
         if not all(_SAFE_TOKEN.match(t) for t in tokens):
             raise KeychainError("keychain path or account contains unsupported characters")
         # The command, including the secret, goes to stdin, never to argv.
-        result = _run(["security", "-i"], " ".join(tokens) + "\n")
+        result = _run([SECURITY, "-i"], " ".join(tokens) + "\n")
         if result.returncode != 0:
             raise KeychainError(f"could not store the key (security exit {result.returncode})")
 
     def get(self, account: str) -> bytes:
-        argv = ["security", "find-generic-password", "-s", SERVICE, "-a", account, "-w"]
+        argv = [SECURITY, "find-generic-password", "-s", SERVICE, "-a", account, "-w"]
         result = _run([*argv, *self._target()], None)
         if result.returncode == _NOT_FOUND_MAC:
             raise KeychainError(f"no backup key for {account} in the keychain")
@@ -88,7 +90,7 @@ class MacKeychain:
         return _decode(result.stdout, "backup key")
 
     def delete(self, account: str) -> None:
-        argv = ["security", "delete-generic-password", "-s", SERVICE, "-a", account]
+        argv = [SECURITY, "delete-generic-password", "-s", SERVICE, "-a", account]
         result = _run([*argv, *self._target()], None)
         if result.returncode not in (0, _NOT_FOUND_MAC):
             raise KeychainError(f"could not delete the key (security exit {result.returncode})")
