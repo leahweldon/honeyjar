@@ -1,0 +1,228 @@
+"""Console side of ``honeyjar harden`` and ``honeyjar undo``."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
+
+from rich import box
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
+
+from honeyjar import keychain, snapshots
+from honeyjar.backup import RETENTION_DAYS, BackupError, Backups, Run, delete_run, list_runs
+from honeyjar.detectors.base import ScanContext
+from honeyjar.harden import Action, Plan, apply_actions, build_plan, select, undo_run
+from honeyjar.models import PathView, ScanResult
+from honeyjar.scanner import run_scan
+
+Ask = Callable[[str], str]
+
+NO_KEYCHAIN = (
+    "No OS keychain is available (macOS Keychain through `security`, or the Linux Secret "
+    "Service through `secret-tool` with a D-Bus session). honeyjar keeps backup keys only "
+    "in the keychain, so it will not change file contents without one."
+)
+
+
+def render_plan(plan: Plan, view: PathView, console: Console) -> None:
+    if plan.actions:
+        table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
+        for column in ("#", "Action", "File", "Change", "Why", "Reversible"):
+            table.add_column(column, justify="right" if column == "#" else "left")
+        for action in plan.actions:
+            table.add_row(
+                str(action.id),
+                action.kind.value,
+                Text(view.show(action.path)),
+                Text(action.change),
+                Text(action.reason),
+                "yes, backed up" if action.needs_backup else "yes",
+            )
+        console.print(Text("Plan", style="bold"))
+        console.print(table)
+    else:
+        console.print("Nothing to change: permissions, settings and history are already in order.")
+    if plan.advice:
+        console.print(Text("\nAdvice (not automated)", style="bold"))
+        for item in plan.advice:
+            console.print(Text.assemble("  ", (item.title, "bold"), f": {item.text}"))
+
+
+def confirm(actions: Sequence[Action], view: PathView, ask: Ask) -> list[Action]:
+    """Ask about each action: y(es), n(o), a(ll remaining), q(uit, keep earlier answers)."""
+    chosen: list[Action] = []
+    for position, action in enumerate(actions):
+        while True:
+            answer = (
+                ask(
+                    f"Apply #{action.id} {action.kind.value} {view.show(action.path)}: "
+                    f"{action.change}? [y]es/[n]o/[a]ll/[q]uit"
+                )
+                .strip()
+                .lower()[:1]
+            )
+            if answer in {"y", "n", "a", "q"}:
+                break
+        if answer == "y":
+            chosen.append(action)
+        elif answer == "a":
+            return chosen + list(actions[position:])
+        elif answer == "q":
+            return chosen
+    return chosen
+
+
+def run_harden(
+    ctx: ScanContext,
+    result: ScanResult,
+    *,
+    apply: bool,
+    only: str | None,
+    console: Console,
+    err_console: Console,
+    ask: Ask,
+) -> int:
+    view = PathView(ctx.home, ctx.real_home)
+    store = keychain.default_store()
+    backups = Backups(ctx.home, ctx.key or b"", store)
+    plan = build_plan(result, ctx, backups.hash)
+    console.print(Text(f"Hardening plan for {result.home_label}", style="dim"))
+    render_plan(plan, view, console)
+    try:
+        selected = select(plan.actions, only)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        return 2
+    if not apply:
+        console.print(
+            "\nDry run: nothing was changed. Apply with `honeyjar harden --apply` "
+            "(add `--only 1,3-5` to choose actions)."
+        )
+        return 0
+    if not selected:
+        console.print("\nNothing to apply.")
+        return 0
+    if store is None and any(a.needs_backup for a in selected):
+        refused = [a for a in selected if a.needs_backup]
+        selected = [a for a in selected if not a.needs_backup]
+        err_console.print(
+            f"[yellow]{NO_KEYCHAIN}[/yellow] Skipping "
+            + ", ".join(f"#{a.id}" for a in refused)
+            + ". Permission changes need no backup and can still be applied."
+        )
+    chosen = confirm(selected, view, ask)
+    if not chosen:
+        console.print("Nothing applied.")
+        return 0
+
+    before, _ = snapshots.save(result)
+    outcome = apply_actions(chosen, ctx, backups)
+    after_result = run_scan(ctx)
+    after, _ = snapshots.save(after_result)
+
+    for action in outcome.applied:
+        console.print(Text(f"  applied #{action.id}: {view.show(action.path)} {action.change}"))
+    for action, reason in outcome.skipped:
+        console.print(
+            Text(f"  skipped #{action.id}: {view.show(action.path)} ({reason})", style="yellow")
+        )
+    if outcome.run is not None:
+        console.print(
+            f"\nApplied {len(outcome.applied)} of {len(chosen)} actions in run "
+            f"[bold]{outcome.run.id}[/bold]. Undo with `honeyjar undo {outcome.run.id}`."
+        )
+    change = after.score - before.score
+    delta = f"+{change}" if change > 0 else str(change) if change < 0 else "±0"
+    console.print(
+        f"Score {before.score} → {after.score} ({delta}). "
+        f"Snapshots {before.id} (before) and {after.id} (after)."
+    )
+    _hint_old_runs(ctx, console)
+    return 0 if not outcome.skipped else 1
+
+
+def _hint_old_runs(ctx: ScanContext, console: Console) -> None:
+    runs, _ = list_runs(ctx.home)
+    old = [r for r in runs if r.is_older_than(RETENTION_DAYS, datetime.now(UTC))]
+    if old:
+        console.print(
+            f"{len(old)} backup run(s) are older than {RETENTION_DAYS} days; "
+            "review or delete them with `honeyjar undo --list`."
+        )
+
+
+def _find_run(runs: list[Run], ref: str | None) -> Run:
+    if ref is None:
+        active = [r for r in runs if r.status != "undone"]
+        if not active:
+            raise BackupError("no run to undo")
+        return active[-1]
+    exact = [r for r in runs if r.id == ref]
+    matches = exact or [r for r in runs if r.id.startswith(ref)]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise BackupError(f"no run matches {ref!r}")
+    raise BackupError(f"{ref!r} matches {len(matches)} runs; use more of the ID")
+
+
+def list_and_prune(
+    ctx: ScanContext, console: Console, confirm_delete: Callable[[str], bool]
+) -> int:
+    runs, warnings = list_runs(ctx.home)
+    for warning in warnings:
+        console.print(Text(f"Warning: {warning}", style="yellow"))
+    if not runs:
+        console.print("No hardening runs yet.")
+        return 0
+    table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
+    for column in ("Run", "Created (UTC)", "Changes", "Status"):
+        table.add_column(column)
+    now = datetime.now(UTC)
+    for run in runs:
+        age = " (older than 30 days)" if run.is_older_than(RETENTION_DAYS, now) else ""
+        table.add_row(run.id, f"{run.created_at:%Y-%m-%d %H:%M:%S}", str(len(run.entries)),
+                      run.status + age)  # fmt: skip
+    console.print(table)
+    old = [r for r in runs if r.is_older_than(RETENTION_DAYS, now)]
+    if old and confirm_delete(
+        f"Delete {len(old)} backup run(s) older than {RETENTION_DAYS} days, with their "
+        "encrypted backups and keychain keys? They can no longer be undone."
+    ):
+        store = keychain.default_store()
+        for run in old:
+            try:
+                delete_run(run, store)
+                console.print(f"Deleted {run.id}.")
+            except (OSError, BackupError) as exc:
+                console.print(Text(f"Could not delete {run.id}: {exc}", style="yellow"))
+    return 0
+
+
+def run_undo(ctx: ScanContext, ref: str | None, *, force: bool, console: Console) -> int:
+    runs, _ = list_runs(ctx.home)
+    try:
+        run = _find_run(runs, ref)
+    except BackupError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        return 2
+    if run.status == "undone":
+        console.print(f"Run {run.id} was already undone.")
+        return 0
+    store = keychain.default_store()
+    if run.needs_key and store is None:
+        console.print(f"[red]Error:[/red] {NO_KEYCHAIN}")
+        return 2
+    backups = Backups(ctx.home, ctx.key or b"", store)
+    outcome = undo_run(run, ctx.home, backups, force=force)
+    for entry in outcome.restored:
+        console.print(Text(f"  restored ~/{entry.path} ({entry.change})"))
+    for entry, reason in outcome.refused:
+        console.print(Text(f"  not restored ~/{entry.path}: {reason}", style="yellow"))
+    if outcome.refused:
+        console.print(f"Run {run.id} is partly undone.")
+        return 1
+    console.print(f"Run {run.id} undone.")
+    return 0

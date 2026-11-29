@@ -18,6 +18,7 @@ from honeyjar.detectors.base import ScanContext
 from honeyjar.diff import SnapshotDiff, compare
 from honeyjar.discovery import DEFAULT_MAX_DEPTH, DiscoveryLimits
 from honeyjar.files import write_private
+from honeyjar.harden_cli import list_and_prune, run_harden, run_undo
 from honeyjar.html_report import render_html
 from honeyjar.keys import FingerprintKeyError, key_path, load_or_create_key
 from honeyjar.models import PathView, Risk, ScanResult, home_label
@@ -116,7 +117,7 @@ MaxDepthOption = Annotated[
 ]
 
 
-def _scan(home: Path | None, roots: list[Path] | None, max_depth: int) -> ScanResult:
+def _context(home: Path | None, roots: list[Path] | None, max_depth: int) -> ScanContext:
     resolved = resolve_home(home)
     try:
         key, created = load_or_create_key(resolved)
@@ -135,7 +136,11 @@ def _scan(home: Path | None, roots: list[Path] | None, max_depth: int) -> ScanRe
             f"Created fingerprint key {escape(shown)} (owner-only). Keep it private; "
             "fingerprints on this machine depend on it."
         )
-    return run_scan(ctx)
+    return ctx
+
+
+def _scan(home: Path | None, roots: list[Path] | None, max_depth: int) -> ScanResult:
+    return run_scan(_context(home, roots, max_depth))
 
 
 @app.command()
@@ -179,10 +184,67 @@ def scan(
         raise typer.Exit(code=1)
 
 
+def _ask(question: str) -> str:
+    try:
+        return str(typer.prompt(question, default="n", show_default=False))
+    except typer.Abort:
+        return "q"
+
+
 @app.command()
-def harden(home: HomeOption = None) -> None:
-    """Move credentials to the OS keychain and apply safer package-manager settings."""
-    _not_implemented("harden", home)
+def harden(
+    home: HomeOption = None,
+    roots: RootOption = None,
+    max_depth: MaxDepthOption = DEFAULT_MAX_DEPTH,
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Make the changes, asking before each one.")
+    ] = False,
+    only: Annotated[
+        str | None,
+        typer.Option("--only", help="Only these actions, e.g. 1,3-5.", show_default=False),
+    ] = None,
+) -> None:
+    """Tighten permissions, package-manager settings and shell history.
+
+    Without --apply this is a dry run that only prints the plan. Every applied
+    change can be reverted with `honeyjar undo`.
+    """
+    ctx = _context(home, roots, max_depth)
+    code = run_harden(
+        ctx,
+        run_scan(ctx),
+        apply=apply,
+        only=only,
+        console=console,
+        err_console=err_console,
+        ask=_ask,
+    )
+    raise typer.Exit(code=code)
+
+
+@app.command()
+def undo(
+    run_id: Annotated[
+        str | None,
+        typer.Argument(
+            help="Run to undo (ID or unique prefix). Default: the latest run.", show_default=False
+        ),
+    ] = None,
+    home: HomeOption = None,
+    list_flag: Annotated[
+        bool, typer.Option("--list", help="List runs and offer to delete old backups.")
+    ] = False,
+    force: Annotated[
+        bool, typer.Option("--force", help="Restore files even if they changed since.")
+    ] = False,
+) -> None:
+    """Restore the files changed by a `honeyjar harden --apply` run."""
+    ctx = _context(home, None, DEFAULT_MAX_DEPTH)
+    if list_flag:
+        code = list_and_prune(ctx, console, lambda q: typer.confirm(q, default=False))
+    else:
+        code = run_undo(ctx, run_id, force=force, console=console)
+    raise typer.Exit(code=code)
 
 
 @app.command()
