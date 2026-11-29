@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import shutil
 from pathlib import Path
 from typing import ClassVar, override
 
@@ -128,16 +129,16 @@ def test_json_output(fake_home: Path, planted_secrets: list[PlantedSecret]) -> N
     assert result.exit_code == 1
     data = json.loads(result.output)
     assert data["schema_version"] == 1
-    assert data["home"] == str(fake_home)
+    assert data["home"] == str(fake_home)  # outside the real home, so shown as is
     assert data["summary"]["findings"] == len(planted_secrets)
     assert data["summary"]["by_risk"] == {"low": 0, "medium": 2, "high": 16, "critical": 15}
     assert data["summary"]["has_critical"] is True
     first = data["findings"][0]
     assert set(first) == {
-        "source", "credential_type", "path", "display_path", "line",
+        "source", "credential_type", "path", "line",
         "risk", "reason", "preview", "fingerprint",
     }  # fmt: skip
-    assert first["display_path"] == "~/.npmrc"
+    assert first["path"] == "~/.npmrc"
     assert data["notes"][0]["line"] == 2
 
 
@@ -162,10 +163,10 @@ def test_table_reports_hidden_count(fake_home: Path) -> None:
     assert "18 below critical not shown." in text
 
 
-def test_clean_home_exits_zero(sandbox_home: Path) -> None:
+def test_clean_home_exits_zero() -> None:
     result = _cli()
     assert result.exit_code == 0, result.output
-    assert f"Scanned {sandbox_home.resolve()}" in _plain(result)
+    assert "Scanned ~\n" in _plain(result)
     assert "No plaintext credentials found in 0 files." in _plain(result)
 
 
@@ -183,7 +184,7 @@ def test_roots_and_max_depth(tmp_path: Path) -> None:
     data = json.loads(
         _cli("--home", str(home), "--root", str(work), "--max-depth", "0", "--json").output
     )
-    assert [f["display_path"] for f in data["findings"]] == [str(work / ".env")]
+    assert [f["path"] for f in data["findings"]] == [str(work / ".env")]
 
 
 def test_warnings_are_rendered(tmp_path: Path) -> None:
@@ -224,3 +225,32 @@ def test_scanner_deduplicates(tmp_path: Path) -> None:
 def test_summary_line(tmp_path: Path, files: dict[str, str | bytes], expected: str) -> None:
     home = write_files(tmp_path / "home", files)
     assert summary_line(_scan(home), Risk.LOW) == expected
+
+
+def test_output_never_reveals_the_real_home(sandbox_home: Path, fake_home: Path) -> None:
+    """A home inside the user's own home is shown with ~, never as an absolute path."""
+    home = sandbox_home / "projects/fake_home"
+    shutil.copytree(fake_home, home)
+    work = write_files(sandbox_home / "work", {".env": "API_KEY=FAKE-scan-0007\n"})
+    real = str(sandbox_home.resolve())
+    for extra in ([], ["--json"]):
+        result = _cli("--home", str(home), "--root", str(home), "--root", str(work), *extra)
+        output = _plain(result)
+        assert real not in output
+        assert sandbox_home.name not in output
+    text = _plain(_cli("--home", str(home), "--root", str(home), "--root", str(work)))
+    assert "Scanned ~/projects/fake_home (shown as ~)" in text
+    assert "~/.npmrc:2" in text
+    assert "$HOME/work/.env:1" in text
+    data = json.loads(_cli("--home", str(home), "--json").output)
+    assert data["home"] == "~/projects/fake_home"
+    assert data["findings"][0]["path"] == "~/.npmrc"
+
+
+def test_relative_home_is_shown_as_typed(fake_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(fake_home.parent)
+    result = _cli("--home", fake_home.name)
+    text = _plain(result)
+    assert f"Scanned {fake_home.name} (shown as ~)" in text
+    assert str(fake_home) not in text
+    assert result.exit_code == 1

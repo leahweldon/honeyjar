@@ -29,12 +29,42 @@ _RANK = {Risk.LOW: 0, Risk.MEDIUM: 1, Risk.HIGH: 2, Risk.CRITICAL: 3}
 _BY_RANK = {rank: risk for risk, rank in _RANK.items()}
 
 
-def display_path(path: Path, home: Path) -> str:
-    """``~/...`` for paths inside ``home``, otherwise the absolute path."""
-    try:
-        return "~/" + path.relative_to(home).as_posix()
-    except ValueError:
-        return str(path)
+def _under(path: Path, base: Path, prefix: str) -> str | None:
+    if path == base:
+        return prefix
+    if path.is_relative_to(base):
+        return f"{prefix}/{path.relative_to(base).as_posix()}"
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class PathView:
+    """How paths are shown, so output never reveals a username or home location.
+
+    Paths in the scanned home show as ``~/...``. Paths in the user's real home
+    but outside the scanned one show as ``$HOME/...``. Anything else is shown
+    as is.
+    """
+
+    home: Path
+    real_home: Path | None = None
+
+    def show(self, path: Path) -> str:
+        shown = _under(path, self.home, "~")
+        if shown is None and self.real_home is not None:
+            shown = _under(path, self.real_home, "$HOME")
+        return shown if shown is not None else str(path)
+
+
+def home_label(typed: Path | None, home: Path, real_home: Path | None) -> str:
+    """The scanned home for display: as typed if relative, else ``~``-based or absolute."""
+    if typed is not None and not typed.is_absolute():
+        return str(typed)
+    if real_home is not None:
+        shown = _under(home, real_home, "~")
+        if shown is not None:
+            return shown
+    return str(home)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,16 +106,15 @@ class Finding:
     def with_risk(self, risk: Risk, extra_reason: str) -> Finding:
         return replace(self, risk=risk, reason=f"{self.reason}; {extra_reason}")
 
-    def location(self, home: Path) -> str:
-        shown = display_path(self.path, home)
+    def location(self, view: PathView) -> str:
+        shown = view.show(self.path)
         return shown if self.line is None else f"{shown}:{self.line}"
 
-    def to_dict(self, home: Path) -> dict[str, Any]:
+    def to_dict(self, view: PathView) -> dict[str, Any]:
         return {
             "source": self.source,
             "credential_type": self.credential_type,
-            "path": str(self.path),
-            "display_path": display_path(self.path, home),
+            "path": view.show(self.path),
             "line": self.line,
             "risk": self.risk.value,
             "reason": self.reason,
@@ -103,11 +132,14 @@ class Note:
     line: int | None
     message: str
 
-    def to_dict(self, home: Path) -> dict[str, Any]:
+    def location(self, view: PathView) -> str:
+        shown = view.show(self.path)
+        return shown if self.line is None else f"{shown}:{self.line}"
+
+    def to_dict(self, view: PathView) -> dict[str, Any]:
         return {
             "source": self.source,
-            "path": str(self.path),
-            "display_path": display_path(self.path, home),
+            "path": view.show(self.path),
             "line": self.line,
             "message": self.message,
         }
@@ -121,11 +153,10 @@ class Issue:
     path: Path | None
     message: str
 
-    def to_dict(self, home: Path) -> dict[str, Any]:
+    def to_dict(self, view: PathView) -> dict[str, Any]:
         return {
             "source": self.source,
-            "path": None if self.path is None else str(self.path),
-            "display_path": None if self.path is None else display_path(self.path, home),
+            "path": None if self.path is None else view.show(self.path),
             "message": self.message,
         }
 
@@ -133,10 +164,17 @@ class Issue:
 @dataclass(slots=True)
 class ScanResult:
     home: Path
+    real_home: Path | None = None
+    #: How to name the scanned home in output (see :func:`home_label`).
+    home_label: str = "~"
     findings: list[Finding] = field(default_factory=list)
     notes: list[Note] = field(default_factory=list)
     issues: list[Issue] = field(default_factory=list)
     files_scanned: int = 0
+
+    @property
+    def view(self) -> PathView:
+        return PathView(self.home, self.real_home)
 
     @property
     def has_critical(self) -> bool:

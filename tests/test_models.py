@@ -5,10 +5,11 @@ from pathlib import Path
 
 import pytest
 
-from honeyjar.models import Finding, Issue, Note, Risk, ScanResult, display_path
+from honeyjar.models import Finding, Issue, Note, PathView, Risk, ScanResult, home_label
 from honeyjar.redact import fingerprint
 
 HOME = Path("/home/fake")
+VIEW = PathView(HOME)
 SECRET = "FAKE-model-secret-value-0001"
 
 
@@ -43,12 +44,11 @@ def test_finding_keeps_no_raw_value() -> None:
 
 def test_finding_location_and_dict() -> None:
     finding = _finding()
-    assert finding.location(HOME) == "~/.npmrc:3"
-    assert _finding(line=None).location(HOME) == "~/.npmrc"
-    data = finding.to_dict(HOME)
+    assert finding.location(VIEW) == "~/.npmrc:3"
+    assert _finding(line=None).location(VIEW) == "~/.npmrc"
+    data = finding.to_dict(VIEW)
     assert data["risk"] == "high"
-    assert data["display_path"] == "~/.npmrc"
-    assert data["path"] == str(HOME / ".npmrc")
+    assert data["path"] == "~/.npmrc"
     assert SECRET not in str(data)
 
 
@@ -58,21 +58,56 @@ def test_with_risk_appends_reason() -> None:
     assert bumped.reason.endswith("; file is world-readable")
 
 
-def test_display_path_outside_home() -> None:
-    assert display_path(Path("/srv/app/.env"), HOME) == "/srv/app/.env"
+REAL = Path("/Users/someone")
+
+
+@pytest.mark.parametrize(
+    ("view", "path", "shown"),
+    [
+        (PathView(HOME), HOME, "~"),
+        (PathView(HOME), HOME / ".npmrc", "~/.npmrc"),
+        (PathView(HOME), Path("/srv/app/.env"), "/srv/app/.env"),
+        (PathView(REAL / "fake", REAL), REAL / "fake/.npmrc", "~/.npmrc"),
+        (PathView(REAL / "fake", REAL), REAL / "work/.env", "$HOME/work/.env"),
+        (PathView(REAL / "fake", REAL), REAL, "$HOME"),
+        (PathView(REAL, REAL), REAL / ".npmrc", "~/.npmrc"),
+    ],
+)
+def test_path_view(view: PathView, path: Path, shown: str) -> None:
+    assert view.show(path) == shown
+
+
+@pytest.mark.parametrize(
+    ("typed", "home", "label"),
+    [
+        (None, REAL, "~"),
+        (REAL, REAL, "~"),
+        (REAL / "x/fake", REAL / "x/fake", "~/x/fake"),
+        (
+            Path("tests/fixtures/fake_home"),
+            REAL / "p/tests/fixtures/fake_home",
+            "tests/fixtures/fake_home",
+        ),
+        (Path("/srv/home"), Path("/srv/home"), "/srv/home"),
+    ],
+)
+def test_home_label(typed: Path | None, home: Path, label: str) -> None:
+    assert home_label(typed, home, REAL) == label
+    assert "someone" not in label
+
+
+def test_home_label_without_real_home() -> None:
+    assert home_label(None, Path("/srv/h"), None) == "/srv/h"
 
 
 def test_note_and_issue_dicts() -> None:
     note = Note("npm", HOME / ".npmrc", 1, "uses ${NPM_TOKEN}")
-    assert note.to_dict(HOME)["display_path"] == "~/.npmrc"
+    assert note.to_dict(VIEW)["path"] == "~/.npmrc"
+    assert note.location(VIEW) == "~/.npmrc:1"
+    assert Note("npm", HOME / ".npmrc", None, "m").location(VIEW) == "~/.npmrc"
     issue = Issue("ssh", None, "skipped")
-    assert issue.to_dict(HOME) == {
-        "source": "ssh",
-        "path": None,
-        "display_path": None,
-        "message": "skipped",
-    }
-    assert Issue("ssh", HOME / "x", "m").to_dict(HOME)["display_path"] == "~/x"
+    assert issue.to_dict(VIEW) == {"source": "ssh", "path": None, "message": "skipped"}
+    assert Issue("ssh", HOME / "x", "m").to_dict(VIEW)["path"] == "~/x"
 
 
 @pytest.mark.parametrize(

@@ -18,7 +18,7 @@ def run_scan(ctx: ScanContext, detectors: Sequence[Detector] | None = None) -> S
     """
     detectors = list(detectors) if detectors is not None else all_detectors()
     order = {d.name: i for i, d in enumerate(detectors)}
-    result = ScanResult(home=ctx.home)
+    result = ScanResult(home=ctx.home, real_home=ctx.real_home, home_label=ctx.label)
     seen: set[tuple[Path, int | None, str]] = set()
     for detector in detectors:
         report = detector.scan(ctx)

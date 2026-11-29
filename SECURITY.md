@@ -12,6 +12,10 @@ promises:
 - **No secret values in output.** Findings show the secret type, its location,
   at most the first 4 characters, and a truncated hash fingerprint. This
   applies to terminal output, reports, logs and error messages.
+- **No local paths in output.** Paths are shown relative to the scanned home
+  (`~/.npmrc`); your own home directory appears as `~` or `$HOME`, never as
+  `/Users/<name>` or `/home/<name>`, so pasted output does not reveal your
+  username.
 - **No copies.** honeyjar does not write secret values anywhere new, except
   into the OS keychain when you ask `harden` to move them there.
 

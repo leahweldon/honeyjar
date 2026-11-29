@@ -20,7 +20,7 @@ from typing import ClassVar
 
 from honeyjar.discovery import DiscoveryLimits
 from honeyjar.heuristics import EnvReference, SecretMatch, classify_value
-from honeyjar.models import Finding, Issue, Note, Risk
+from honeyjar.models import Finding, Issue, Note, Risk, home_label
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
 _GLOB_CHARS = frozenset("*?[")
@@ -31,6 +31,9 @@ class ScanContext:
     home: Path
     roots: tuple[Path, ...]
     limits: DiscoveryLimits
+    #: The user's own home, used only to keep it out of displayed paths.
+    real_home: Path | None = None
+    label: str = "~"
 
     @classmethod
     def create(
@@ -38,10 +41,21 @@ class ScanContext:
         home: Path,
         roots: Iterable[Path] | None = None,
         limits: DiscoveryLimits | None = None,
+        *,
+        typed_home: Path | None = None,
+        real_home: Path | None = None,
     ) -> ScanContext:
+        """Resolve paths. ``typed_home`` is ``--home`` as the user wrote it, for display."""
         home = home.resolve()
+        real = (real_home or Path.home()).resolve()
         resolved = tuple(dict.fromkeys(r.resolve() for r in roots or ())) or (home,)
-        return cls(home=home, roots=resolved, limits=limits or DiscoveryLimits())
+        return cls(
+            home=home,
+            roots=resolved,
+            limits=limits or DiscoveryLimits(),
+            real_home=real,
+            label=home_label(typed_home, home, real),
+        )
 
     def allowed(self, path: Path) -> bool:
         """True if ``path``, after resolving symlinks, is inside home or a scan root."""
