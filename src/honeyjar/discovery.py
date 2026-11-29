@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+DEFAULT_MAX_DEPTH = 5
 DOTENV_NAME = re.compile(r"^\.env(?:\..+)?$")
 
 SKIP_DIRS = frozenset(
@@ -23,7 +24,7 @@ SKIP_DIRS = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class DiscoveryLimits:
-    max_depth: int = 5
+    max_depth: int = DEFAULT_MAX_DEPTH
     max_entries: int = 50_000
     time_limit: float = 10.0
 

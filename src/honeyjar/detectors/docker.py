@@ -22,7 +22,7 @@ class DockerDetector(Detector):
     def parse(self, src: SourceFile, ctx: ScanContext) -> None:
         data = mapping(load_json(src.text))
         if data.get("credsStore") or data.get("credHelpers"):
-            src.note("uses a credential helper (good practice)", line=src.line_of("cred"))
+            src.note("uses a credential helper", line=src.line_of("cred"))
         for entry in mapping(data.get("auths")).values():
             entry = mapping(entry)
             auth = string(entry.get("auth"))

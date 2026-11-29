@@ -25,7 +25,7 @@ class AwsDetector(Detector):
             values = dict(config.items(section))
             if "credential_process" in values:
                 src.note(
-                    f"[{section}] uses credential_process (good practice)",
+                    f"[{section}] uses credential_process",
                     line=src.line_of("credential_process"),
                 )
             secret = values.get("aws_secret_access_key", "").strip()

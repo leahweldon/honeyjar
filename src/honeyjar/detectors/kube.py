@@ -35,7 +35,7 @@ class KubeDetector(Detector):
             name = string(mapping(entry).get("name")) or "?"
             if "exec" in user:
                 src.note(
-                    f"user {name} uses an exec credential plugin (good practice)",
+                    f"user {name} uses an exec credential plugin",
                     line=src.line_of("exec:"),
                 )
             provider = mapping(mapping(user.get("auth-provider")).get("config"))

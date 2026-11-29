@@ -122,7 +122,7 @@ class SourceFile:
         self.notes.append(Note(self.source, self.path, line, message))
 
     def note_reference(self, variable: str, *, line: int | None = None) -> None:
-        self.note(f"uses ${{{variable}}} instead of a stored value (good practice)", line=line)
+        self.note(f"uses ${{{variable}}} instead of a stored value", line=line)
 
     def add_value(
         self,
