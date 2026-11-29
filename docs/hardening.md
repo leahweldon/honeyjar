@@ -78,6 +78,36 @@ Minimum versions (npm 11.10, Yarn 4.10, pip 26.1 for relative values, uv
 0.9.17 for relative values) come from release notes and the secondary
 sources below. The official pages do not state them.
 
+#### Trade-offs and opting back in
+
+The plan prints these notes under the table, next to the number of each
+settings action.
+
+**Install scripts.** Blocking them stops a malicious package from running
+code on install. It also stops legitimate build steps: native modules built
+with node-gyp, packages that download a binary in `postinstall`, and some
+CLIs. These fail or install without their binary until you allow them.
+Allow them per package, not globally.
+
+**Release cooldown.** A 7-day minimum age skips the window in which most
+poisoned releases are published and pulled. It also delays every new
+release, including an urgent security fix, by the same 7 days. Exempt the
+package that needs the fix, rather than turning the cooldown off.
+
+| Tool | Allow a package's install scripts | Skip the cooldown for a package or one command |
+| --- | --- | --- |
+| npm | One install: `npm install --ignore-scripts=false`. One package after installing: `npm rebuild <pkg> --ignore-scripts=false`. One project: `ignore-scripts=false` in that project's `.npmrc` (project settings override `~/.npmrc`). | `min-release-age-exclude[]=<pkg or glob>` in `.npmrc` (repeat the line for more packages). |
+| pnpm | `pnpm approve-builds <pkg>`, which records `allowBuilds: { <pkg>: true }` in `pnpm-workspace.yaml` (pnpm 11; pnpm 10 used `onlyBuiltDependencies`). | `minimumReleaseAgeExclude: [<pkg>]` in `pnpm-workspace.yaml` or the global `config.yaml`; entries can be names, `@scope/*` patterns or exact versions. |
+| Yarn | `"dependenciesMeta": { "<pkg>": { "built": true } }` in the root `package.json`. With `enableScripts: false` only packages marked `built: true` are built. | `npmPreapprovedPackages: [<pkg or glob>]` in the project's `.yarnrc.yml`. Yarn documents it as excluding packages from "all of the package gates". |
+| Bun | `bun pm trust <pkg>`, or `"trustedDependencies": [...]` in `package.json`. Defining the list replaces Bun's built-in allow list. | `minimumReleaseAgeExcludes = ["<pkg>"]` under `[install]` (names or exact versions), or `bun install --minimum-release-age-excludes <pkg>` for one install. |
+| pip | No install-script setting (see `only-binary` above). | No per-package exemption. For one command, pass `pip install --uploaded-prior-to <ISO date> <pkg>`; command-line options override pip.conf. `pip install --isolated ...` ignores all user configuration, including index settings. |
+| uv | No install-script setting (see `no-build` above). | `exclude-newer-package = { <pkg> = false }` in `uv.toml` or `[tool.uv]`, or `--exclude-newer-package <pkg>=false` for one command. A project's own settings override the user `uv.toml`. |
+
+Check the details against your installed version. Some of these come from
+parts of the official pages that the review read only in summary: npm's
+`min-release-age-exclude`, uv's `exclude-newer-package`, and Yarn's
+statement that `npmPreapprovedPackages` covers the age gate.
+
 ### 3. Shell history
 
 For `~/.bash_history`, `~/.zsh_history`, `~/.zhistory`, `~/.sh_history` and
@@ -168,6 +198,13 @@ Official documentation, checked November 2026:
   friendly durations such as `1 week`; `no-build`) and
   [configuration files](https://docs.astral.sh/uv/concepts/configuration-files/)
   (`~/.config/uv/uv.toml`)
+- Opting back in: [npm rebuild](https://docs.npmjs.com/cli/v11/commands/npm-rebuild/),
+  [pnpm approve-builds](https://pnpm.io/cli/approve-builds),
+  [Yarn manifest `dependenciesMeta`](https://yarnpkg.com/configuration/manifest),
+  [bun pm trust](https://bun.com/docs/pm/cli/pm), [bun install](https://bun.com/docs/pm/cli/install)
+  (`--minimum-release-age-excludes`), [pip general options](https://pip.pypa.io/en/stable/cli/pip/)
+  (`--isolated`), [uv CLI reference](https://docs.astral.sh/uv/reference/cli/) and
+  [uv resolution](https://docs.astral.sh/uv/concepts/resolution/) (`exclude-newer-package`)
 - macOS `security(1)` man page: `-i` reads commands from stdin; `create-keychain -p`
   is documented as insecure, so honeyjar's tests send that password on stdin too.
 
