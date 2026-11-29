@@ -1,0 +1,263 @@
+"""Package-manager safety settings, edited without disturbing formatting.
+
+Each tool's edit is a pure function from the current file text to the new
+text plus a list of changes. Values that are already safe (or stricter) are
+left alone, so a second run changes nothing. Option names and file locations
+are documented, with sources, in docs/hardening.md.
+"""
+
+from __future__ import annotations
+
+import io
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import tomlkit
+from ruamel.yaml import YAML
+from ruamel.yaml.comments import CommentedMap
+from tomlkit.items import Table
+
+COOLDOWN_DAYS = 7
+
+Edit = Callable[[str], tuple[str, list[str]]]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSettings:
+    tool: str
+    #: Per-user config files, relative to home; the first existing one is edited.
+    paths: tuple[str, ...]
+    edit: Edit
+    reason: str
+
+
+# --- INI (line based) --------------------------------------------------------
+
+_HEADER = re.compile(r"^\s*\[\s*([^\]]+?)\s*\]\s*$")
+
+
+def _key_line(key: str) -> re.Pattern[str]:
+    return re.compile(rf"^(\s*{re.escape(key)}\s*[=:]\s*)(.*?)(\s*)$")
+
+
+def _section_range(lines: list[str], section: str | None) -> tuple[int, int] | None:
+    headers = [(i, m.group(1).lower()) for i, ln in enumerate(lines) if (m := _HEADER.match(ln))]
+    if section is None:
+        return 0, headers[0][0] if headers else len(lines)
+    for pos, (index, name) in enumerate(headers):
+        if name == section:
+            end = headers[pos + 1][0] if pos + 1 < len(headers) else len(lines)
+            return index + 1, end
+    return None
+
+
+def ini_value(text: str, key: str, section: str | None = None) -> str | None:
+    """The last value of ``key`` in ``section`` (None = before any section header)."""
+    lines = text.splitlines()
+    bounds = _section_range(lines, section)
+    if bounds is None:
+        return None
+    pattern = _key_line(key)
+    value = None
+    for line in lines[bounds[0] : bounds[1]]:
+        if line.lstrip().startswith(("#", ";")):
+            continue
+        match = pattern.match(line)
+        if match:
+            value = match.group(2)
+    return value
+
+
+def ini_set(
+    text: str,
+    key: str,
+    value: str,
+    *,
+    section: str | None = None,
+    sep: str = " = ",
+) -> str:
+    """Set ``key`` in ``section``, keeping every other line byte for byte."""
+    lines = text.splitlines(keepends=True)
+    plain = [ln.rstrip("\r\n") for ln in lines]
+    bounds = _section_range(plain, section)
+    pattern = _key_line(key)
+    if bounds is not None:
+        start, end = bounds
+        hits = [
+            i for i in range(start, end)
+            if not plain[i].lstrip().startswith(("#", ";")) and pattern.match(plain[i])
+        ]  # fmt: skip
+        if hits:
+            i = hits[-1]
+            match = pattern.match(plain[i])
+            assert match is not None  # noqa: S101 - matched above
+            ending = lines[i][len(plain[i]) :]
+            lines[i] = f"{match.group(1)}{value}{match.group(3)}{ending or chr(10)}"
+            return "".join(lines)
+        insert = end
+        while insert > start and not plain[insert - 1].strip():
+            insert -= 1
+        if insert > 0 and not lines[insert - 1].endswith("\n"):
+            lines[insert - 1] += "\n"
+        lines.insert(insert, f"{key}{sep}{value}\n")
+        return "".join(lines)
+    prefix = "" if not text or text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")
+    return f"{text}{prefix}[{section}]\n{key}{sep}{value}\n"
+
+
+def _is_true(value: str | None) -> bool:
+    return value is not None and value.strip().strip("'\"").lower() == "true"
+
+
+def _int_at_least(value: str | None, minimum: int) -> bool:
+    try:
+        return value is not None and int(value.strip().strip("'\"")) >= minimum
+    except ValueError:
+        return False
+
+
+def edit_npmrc(text: str) -> tuple[str, list[str]]:
+    changes = []
+    if not _is_true(ini_value(text, "ignore-scripts")):
+        text = ini_set(text, "ignore-scripts", "true", sep="=")
+        changes.append("ignore-scripts=true")
+    if not _int_at_least(ini_value(text, "min-release-age"), COOLDOWN_DAYS):
+        text = ini_set(text, "min-release-age", str(COOLDOWN_DAYS), sep="=")
+        changes.append(f"min-release-age={COOLDOWN_DAYS}")
+    return text, changes
+
+
+_PIP_DAYS = re.compile(r"^P(\d+)D$", re.IGNORECASE)
+
+
+def _pip_cooldown_ok(value: str | None) -> bool:
+    if value is None or not value.strip():
+        return False
+    match = _PIP_DAYS.match(value.strip())
+    # An absolute date is the user's own choice; leave it.
+    return match is None or int(match.group(1)) >= COOLDOWN_DAYS
+
+
+def edit_pip_conf(text: str) -> tuple[str, list[str]]:
+    key = "uploaded-prior-to"
+    if any(_pip_cooldown_ok(ini_value(text, key, s)) for s in ("global", "install")):
+        return text, []
+    return ini_set(text, key, f"P{COOLDOWN_DAYS}D", section="global"), [
+        f"[global] {key} = P{COOLDOWN_DAYS}D"
+    ]
+
+
+# --- YAML (round trip) -------------------------------------------------------
+
+
+def _yaml_edit(text: str, apply: Callable[[dict[Any, Any]], list[str]]) -> tuple[str, list[str]]:
+    yaml = YAML()
+    yaml.preserve_quotes = True
+    data: Any = yaml.load(text) if text.strip() else None
+    if data is None:
+        data = CommentedMap()
+    if not isinstance(data, dict):
+        raise ValueError("top level is not a mapping")
+    changes = apply(data)
+    if not changes:
+        return text, []
+    out = io.StringIO()
+    yaml.dump(data, out)
+    return out.getvalue(), changes
+
+
+def _yarn(data: dict[Any, Any]) -> list[str]:
+    changes = []
+    if data.get("enableScripts") is True:
+        data["enableScripts"] = False
+        changes.append("enableScripts: false")
+    if "npmMinimalAgeGate" not in data:
+        data["npmMinimalAgeGate"] = "1w"
+        changes.append('npmMinimalAgeGate: "1w"')
+    return changes
+
+
+def edit_yarnrc(text: str) -> tuple[str, list[str]]:
+    return _yaml_edit(text, _yarn)
+
+
+PNPM_MINUTES = COOLDOWN_DAYS * 24 * 60
+
+
+def _pnpm(data: dict[Any, Any]) -> list[str]:
+    changes = []
+    current = data.get("minimumReleaseAge")
+    if not isinstance(current, int) or isinstance(current, bool) or current < PNPM_MINUTES:
+        data["minimumReleaseAge"] = PNPM_MINUTES
+        changes.append(f"minimumReleaseAge: {PNPM_MINUTES}")
+    if data.get("dangerouslyAllowAllBuilds") is True:
+        data["dangerouslyAllowAllBuilds"] = False
+        changes.append("dangerouslyAllowAllBuilds: false")
+    return changes
+
+
+def edit_pnpm_config(text: str) -> tuple[str, list[str]]:
+    return _yaml_edit(text, _pnpm)
+
+
+# --- TOML (tomlkit) ----------------------------------------------------------
+
+BUN_SECONDS = COOLDOWN_DAYS * 24 * 60 * 60
+
+
+def edit_bunfig(text: str) -> tuple[str, list[str]]:
+    doc = tomlkit.parse(text)
+    install = doc.get("install")
+    if install is None:
+        install = tomlkit.table()
+        doc["install"] = install
+    if not isinstance(install, Table):
+        raise ValueError("[install] is not a table")
+    current = install.get("minimumReleaseAge")
+    if isinstance(current, int) and not isinstance(current, bool) and current >= BUN_SECONDS:
+        return text, []
+    install["minimumReleaseAge"] = BUN_SECONDS
+    return tomlkit.dumps(doc), [f"[install] minimumReleaseAge = {BUN_SECONDS}"]
+
+
+def edit_uv_toml(text: str) -> tuple[str, list[str]]:
+    doc = tomlkit.parse(text)
+    if "exclude-newer" in doc:
+        return text, []
+    doc["exclude-newer"] = "1 week"
+    return tomlkit.dumps(doc), ['exclude-newer = "1 week"']
+
+
+TOOLS: Sequence[ToolSettings] = (
+    ToolSettings(
+        "npm", (".npmrc",), edit_npmrc,
+        "block install scripts and versions newer than 7 days (min-release-age needs npm 11.10+)",
+    ),
+    ToolSettings(
+        "pnpm",
+        ("Library/Preferences/pnpm/config.yaml", ".config/pnpm/config.yaml"),
+        edit_pnpm_config,
+        "hold back versions newer than 7 days and keep dependency builds opt-in",
+    ),
+    ToolSettings(
+        "yarn", (".yarnrc.yml",), edit_yarnrc,
+        "keep dependency scripts off and hold back versions newer than 1 week "
+        "(npmMinimalAgeGate needs Yarn 4.10+; older Yarn rejects unknown settings)",
+    ),
+    ToolSettings(
+        "bun", (".bunfig.toml",), edit_bunfig,
+        "hold back versions newer than 7 days (dependency scripts are already opt-in)",
+    ),
+    ToolSettings(
+        "pip",
+        (".config/pip/pip.conf", "Library/Application Support/pip/pip.conf", ".pip/pip.conf"),
+        edit_pip_conf,
+        "hold back uploads newer than 7 days (relative values need pip 26.1+)",
+    ),
+    ToolSettings(
+        "uv", (".config/uv/uv.toml",), edit_uv_toml,
+        "hold back uploads newer than 1 week (relative values need uv 0.9.17+)",
+    ),
+)  # fmt: skip
