@@ -14,7 +14,13 @@ Rules for fixture values:
 - `.docker/config.json` stores `fake-dev:FAKE-docker-registry-password-0018`
   base64-encoded in its `auth` field, as Docker does.
 - `projects/webapp/.env.example` holds placeholders only and is a negative case.
+- `projects/api/.env.local` references `${GITHUB_TOKEN}` instead of a literal:
+  good practice, not a finding.
+- The `fake_home` pytest fixture sets owner-only permissions on its copy, so
+  expected risk levels do not depend on the checkout's umask.
 
-`fake_home_manifest.json` lists every planted secret (file, kind, value). When
+`fake_home_manifest.json` lists every planted secret with the credential type
+and risk level `honeyjar scan` must report, plus `identifiers`: `FAKE-` values
+that are not secrets (AWS access key IDs, the SSH public key). When
 you add or change a fixture secret, update the manifest; the fixture tests fail
 otherwise.

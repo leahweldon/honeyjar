@@ -2,179 +2,216 @@
   "secrets": [
     {
       "path": ".npmrc",
-      "kind": "npm token",
+      "type": "npm auth token",
+      "risk": "critical",
       "value": "FAKE-npm-token-honeyjar-0001"
     },
     {
       "path": ".yarnrc.yml",
-      "kind": "npm token",
+      "type": "npm auth token",
+      "risk": "critical",
       "value": "FAKE-yarn-token-honeyjar-0002"
     },
     {
       "path": ".pypirc",
-      "kind": "pypi token",
+      "type": "pypi token",
+      "risk": "critical",
       "value": "FAKE-pypi-token-honeyjar-0003"
     },
     {
       "path": ".pypirc",
-      "kind": "pypi token",
+      "type": "pypi token",
+      "risk": "high",
       "value": "FAKE-testpypi-token-honeyjar-0004"
     },
     {
       "path": ".config/pip/pip.conf",
-      "kind": "package index password",
+      "type": "package index password",
+      "risk": "high",
       "value": "FAKE-pip-index-password-0005"
     },
     {
       "path": ".config/gh/hosts.yml",
-      "kind": "github cli token",
+      "type": "github oauth token",
+      "risk": "critical",
       "value": "FAKE-gh-oauth-token-honeyjar-0006"
     },
     {
       "path": ".git-credentials",
-      "kind": "git credential",
+      "type": "git credential",
+      "risk": "critical",
       "value": "FAKE-git-credential-token-0007"
     },
     {
       "path": ".netrc",
-      "kind": "netrc password",
+      "type": "netrc password",
+      "risk": "high",
       "value": "FAKE-netrc-password-honeyjar-0008"
     },
     {
       "path": ".aws/credentials",
-      "kind": "aws credential",
-      "value": "FAKE-AWS-ACCESS-KEY-ID-0009"
-    },
-    {
-      "path": ".aws/credentials",
-      "kind": "aws credential",
+      "type": "aws secret access key",
+      "risk": "critical",
       "value": "FAKE-aws-secret-access-key-honeyjar-0010"
     },
     {
       "path": ".aws/credentials",
-      "kind": "aws credential",
-      "value": "FAKE-AWS-ACCESS-KEY-ID-0011"
-    },
-    {
-      "path": ".aws/credentials",
-      "kind": "aws credential",
+      "type": "aws secret access key",
+      "risk": "high",
       "value": "FAKE-aws-secret-access-key-honeyjar-0012"
     },
     {
       "path": ".aws/credentials",
-      "kind": "aws credential",
+      "type": "aws session token",
+      "risk": "high",
       "value": "FAKE-aws-session-token-honeyjar-0013"
     },
     {
       "path": ".config/gcloud/application_default_credentials.json",
-      "kind": "gcloud credential",
+      "type": "oauth client secret",
+      "risk": "medium",
       "value": "FAKE-gcloud-client-secret-0014"
     },
     {
       "path": ".config/gcloud/application_default_credentials.json",
-      "kind": "gcloud credential",
+      "type": "gcloud refresh token",
+      "risk": "critical",
       "value": "FAKE-gcloud-refresh-token-honeyjar-0015"
     },
     {
       "path": ".azure/msal_token_cache.json",
-      "kind": "azure token",
+      "type": "azure access token",
+      "risk": "high",
       "value": "FAKE-azure-access-token-honeyjar-0016"
     },
     {
       "path": ".azure/msal_token_cache.json",
-      "kind": "azure token",
+      "type": "azure refresh token",
+      "risk": "critical",
       "value": "FAKE-azure-refresh-token-honeyjar-0017"
     },
     {
       "path": ".docker/config.json",
-      "kind": "docker registry credential",
+      "type": "docker registry credential",
+      "risk": "critical",
       "value": "FAKE-docker-registry-password-0018",
       "encoding": "docker-auth"
     },
     {
       "path": ".docker/config.json",
-      "kind": "docker registry credential",
+      "type": "docker identity token",
+      "risk": "critical",
       "value": "FAKE-docker-identity-token-0019"
     },
     {
       "path": ".kube/config",
-      "kind": "kubernetes token",
+      "type": "kubernetes token",
+      "risk": "critical",
       "value": "FAKE-kube-bearer-token-honeyjar-0020"
     },
     {
       "path": ".ssh/id_ed25519",
-      "kind": "ssh private key",
+      "type": "ssh private key",
+      "risk": "high",
       "value": "FAKE-ssh-private-key-body-honeyjar-0021-not-a-real-key"
     },
     {
       "path": ".ssh/id_rsa_deploy",
-      "kind": "ssh private key",
+      "type": "ssh private key",
+      "risk": "high",
       "value": "FAKE-rsa-private-key-body-honeyjar-0022-not-a-real-key"
     },
     {
       "path": ".cargo/credentials.toml",
-      "kind": "cargo token",
+      "type": "cargo registry token",
+      "risk": "critical",
       "value": "FAKE-cargo-token-honeyjar-0023"
     },
     {
       "path": ".gem/credentials",
-      "kind": "rubygems api key",
+      "type": "rubygems api key",
+      "risk": "critical",
       "value": "FAKE-rubygems-api-key-0024"
     },
     {
       "path": ".zsh_history",
-      "kind": "shell history secret",
+      "type": "github token",
+      "risk": "critical",
       "value": "FAKE-history-github-token-0025"
     },
     {
       "path": ".zsh_history",
-      "kind": "shell history secret",
+      "type": "bearer token",
+      "risk": "high",
       "value": "FAKE-history-bearer-token-0026"
     },
     {
       "path": ".bash_history",
-      "kind": "shell history secret",
+      "type": "openai api key",
+      "risk": "high",
       "value": "FAKE-history-openai-key-0027"
     },
     {
       "path": ".bash_history",
-      "kind": "shell history secret",
+      "type": "database password",
+      "risk": "high",
       "value": "FAKE-history-mysql-password-0028"
     },
     {
       "path": ".claude.json",
-      "kind": "ai tool config secret",
+      "type": "github token",
+      "risk": "critical",
       "value": "FAKE-mcp-github-token-honeyjar-0029"
     },
     {
       "path": ".cursor/mcp.json",
-      "kind": "ai tool config secret",
+      "type": "database password",
+      "risk": "high",
       "value": "FAKE-mcp-postgres-password-0030"
     },
     {
       "path": ".codex/auth.json",
-      "kind": "ai tool config secret",
+      "type": "openai api key",
+      "risk": "high",
       "value": "FAKE-codex-openai-key-honeyjar-0031"
     },
     {
       "path": "projects/webapp/.env",
-      "kind": "dotenv secret",
+      "type": "database password",
+      "risk": "high",
       "value": "FAKE-env-db-password-0032"
     },
     {
       "path": "projects/webapp/.env",
-      "kind": "dotenv secret",
+      "type": "stripe secret key",
+      "risk": "high",
       "value": "FAKE-env-stripe-secret-key-0033"
     },
     {
       "path": "projects/webapp/.env",
-      "kind": "dotenv secret",
+      "type": "anthropic api key",
+      "risk": "high",
       "value": "FAKE-env-anthropic-key-honeyjar-0034"
     },
     {
       "path": "projects/api/.env.local",
-      "kind": "dotenv secret",
+      "type": "generic secret",
+      "risk": "medium",
       "value": "FAKE-env-jwt-signing-secret-0035"
+    }
+  ],
+  "identifiers": [
+    {
+      "path": ".aws/credentials",
+      "value": "FAKE-AWS-ACCESS-KEY-ID-0009"
+    },
+    {
+      "path": ".aws/credentials",
+      "value": "FAKE-AWS-ACCESS-KEY-ID-0011"
+    },
+    {
+      "path": ".ssh/id_ed25519.pub",
+      "value": "FAKE-ssh-public-key-honeyjar"
     }
   ]
 }

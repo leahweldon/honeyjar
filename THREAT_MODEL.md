@@ -46,6 +46,18 @@ predictable places, and installing a package can run arbitrary code.
   password managers, CI systems and cloud consoles.
 - **Malicious code itself.** honeyjar does not inspect packages or block installs.
 
+## What `scan` does not look at
+
+- Environment variables and process memory of the running session.
+- OS keychains, password managers and browser storage.
+- Encrypted or binary token stores (for example gcloud `credentials.db`,
+  macOS MSAL caches).
+- `.env` files inside hidden folders, `node_modules`, virtualenvs and build
+  output, beyond the configured depth, or after the discovery budget runs out
+  (a warning says so).
+- Files outside the scanned home and `--root` directories, including symlink
+  targets outside them.
+
 ## Assumptions
 
 - honeyjar runs as the user whose home it inspects, and is installed from a
