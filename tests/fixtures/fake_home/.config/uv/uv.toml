@@ -1,0 +1,6 @@
+# uv user settings
+python-preference = "managed"
+
+[[index]]
+name = "internal"
+url = "https://pypi.internal.example.com/simple"
