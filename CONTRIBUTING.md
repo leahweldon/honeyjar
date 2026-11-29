@@ -35,6 +35,21 @@ commit and pytest on push. Coverage must stay at or above 90%.
   `honeyjar.redact` before it is printed or written.
 - Keep comments short and technical.
 
+## Adding a detector
+
+1. Create `src/honeyjar/detectors/<source>.py` with a `Detector` subclass:
+   set `name`, `title` and `paths` (relative to home, globs allowed), and
+   implement `parse(src, ctx)`.
+2. Parse the real format with the helpers in `detectors/parsers.py`; do not
+   grep. Record results with `src.add(...)` (a finding), `src.add_value(...)`
+   (name/value pairs classified by `honeyjar.heuristics`) or `src.note(...)`.
+3. Never open files yourself: `Detector.scan` handles reading, the
+   home/root boundary, symlinks, size limits, permission checks and parse
+   errors. Expand `~` with `ctx.expand_user`, never `Path.expanduser`.
+4. Register the class in `DETECTORS` in `detectors/__init__.py`.
+5. Add tests with temp homes (`tests/helpers.py`), and add a planted secret to
+   the fixture and its manifest.
+
 ## Commits
 
 Use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`,
