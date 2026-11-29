@@ -1,0 +1,5 @@
+[user]
+	name = Fake Developer
+	email = fake-dev@example.com
+[credential]
+	helper = store

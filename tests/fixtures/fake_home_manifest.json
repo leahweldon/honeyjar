@@ -1,0 +1,180 @@
+{
+  "secrets": [
+    {
+      "path": ".npmrc",
+      "kind": "npm token",
+      "value": "FAKE-npm-token-honeyjar-0001"
+    },
+    {
+      "path": ".yarnrc.yml",
+      "kind": "npm token",
+      "value": "FAKE-yarn-token-honeyjar-0002"
+    },
+    {
+      "path": ".pypirc",
+      "kind": "pypi token",
+      "value": "FAKE-pypi-token-honeyjar-0003"
+    },
+    {
+      "path": ".pypirc",
+      "kind": "pypi token",
+      "value": "FAKE-testpypi-token-honeyjar-0004"
+    },
+    {
+      "path": ".config/pip/pip.conf",
+      "kind": "package index password",
+      "value": "FAKE-pip-index-password-0005"
+    },
+    {
+      "path": ".config/gh/hosts.yml",
+      "kind": "github cli token",
+      "value": "FAKE-gh-oauth-token-honeyjar-0006"
+    },
+    {
+      "path": ".git-credentials",
+      "kind": "git credential",
+      "value": "FAKE-git-credential-token-0007"
+    },
+    {
+      "path": ".netrc",
+      "kind": "netrc password",
+      "value": "FAKE-netrc-password-honeyjar-0008"
+    },
+    {
+      "path": ".aws/credentials",
+      "kind": "aws credential",
+      "value": "FAKE-AWS-ACCESS-KEY-ID-0009"
+    },
+    {
+      "path": ".aws/credentials",
+      "kind": "aws credential",
+      "value": "FAKE-aws-secret-access-key-honeyjar-0010"
+    },
+    {
+      "path": ".aws/credentials",
+      "kind": "aws credential",
+      "value": "FAKE-AWS-ACCESS-KEY-ID-0011"
+    },
+    {
+      "path": ".aws/credentials",
+      "kind": "aws credential",
+      "value": "FAKE-aws-secret-access-key-honeyjar-0012"
+    },
+    {
+      "path": ".aws/credentials",
+      "kind": "aws credential",
+      "value": "FAKE-aws-session-token-honeyjar-0013"
+    },
+    {
+      "path": ".config/gcloud/application_default_credentials.json",
+      "kind": "gcloud credential",
+      "value": "FAKE-gcloud-client-secret-0014"
+    },
+    {
+      "path": ".config/gcloud/application_default_credentials.json",
+      "kind": "gcloud credential",
+      "value": "FAKE-gcloud-refresh-token-honeyjar-0015"
+    },
+    {
+      "path": ".azure/msal_token_cache.json",
+      "kind": "azure token",
+      "value": "FAKE-azure-access-token-honeyjar-0016"
+    },
+    {
+      "path": ".azure/msal_token_cache.json",
+      "kind": "azure token",
+      "value": "FAKE-azure-refresh-token-honeyjar-0017"
+    },
+    {
+      "path": ".docker/config.json",
+      "kind": "docker registry credential",
+      "value": "FAKE-docker-registry-password-0018",
+      "encoding": "docker-auth"
+    },
+    {
+      "path": ".docker/config.json",
+      "kind": "docker registry credential",
+      "value": "FAKE-docker-identity-token-0019"
+    },
+    {
+      "path": ".kube/config",
+      "kind": "kubernetes token",
+      "value": "FAKE-kube-bearer-token-honeyjar-0020"
+    },
+    {
+      "path": ".ssh/id_ed25519",
+      "kind": "ssh private key",
+      "value": "FAKE-ssh-private-key-body-honeyjar-0021-not-a-real-key"
+    },
+    {
+      "path": ".ssh/id_rsa_deploy",
+      "kind": "ssh private key",
+      "value": "FAKE-rsa-private-key-body-honeyjar-0022-not-a-real-key"
+    },
+    {
+      "path": ".cargo/credentials.toml",
+      "kind": "cargo token",
+      "value": "FAKE-cargo-token-honeyjar-0023"
+    },
+    {
+      "path": ".gem/credentials",
+      "kind": "rubygems api key",
+      "value": "FAKE-rubygems-api-key-0024"
+    },
+    {
+      "path": ".zsh_history",
+      "kind": "shell history secret",
+      "value": "FAKE-history-github-token-0025"
+    },
+    {
+      "path": ".zsh_history",
+      "kind": "shell history secret",
+      "value": "FAKE-history-bearer-token-0026"
+    },
+    {
+      "path": ".bash_history",
+      "kind": "shell history secret",
+      "value": "FAKE-history-openai-key-0027"
+    },
+    {
+      "path": ".bash_history",
+      "kind": "shell history secret",
+      "value": "FAKE-history-mysql-password-0028"
+    },
+    {
+      "path": ".claude.json",
+      "kind": "ai tool config secret",
+      "value": "FAKE-mcp-github-token-honeyjar-0029"
+    },
+    {
+      "path": ".cursor/mcp.json",
+      "kind": "ai tool config secret",
+      "value": "FAKE-mcp-postgres-password-0030"
+    },
+    {
+      "path": ".codex/auth.json",
+      "kind": "ai tool config secret",
+      "value": "FAKE-codex-openai-key-honeyjar-0031"
+    },
+    {
+      "path": "projects/webapp/.env",
+      "kind": "dotenv secret",
+      "value": "FAKE-env-db-password-0032"
+    },
+    {
+      "path": "projects/webapp/.env",
+      "kind": "dotenv secret",
+      "value": "FAKE-env-stripe-secret-key-0033"
+    },
+    {
+      "path": "projects/webapp/.env",
+      "kind": "dotenv secret",
+      "value": "FAKE-env-anthropic-key-honeyjar-0034"
+    },
+    {
+      "path": "projects/api/.env.local",
+      "kind": "dotenv secret",
+      "value": "FAKE-env-jwt-signing-secret-0035"
+    }
+  ]
+}

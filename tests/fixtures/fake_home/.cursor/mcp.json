@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "postgres": {
+      "command": "example-postgres-mcp",
+      "env": {
+        "DATABASE_URL": "postgres://app:FAKE-mcp-postgres-password-0030@db.example.com/app"
+      }
+    }
+  }
+}
