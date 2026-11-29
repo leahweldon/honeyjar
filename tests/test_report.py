@@ -145,6 +145,19 @@ def test_html_contents(home_in_real_home: Path, tmp_path: Path) -> None:
     assert ".ring { --pct: 13;" in html
 
 
+def test_html_labels_use_sentence_case(home_in_real_home: Path, tmp_path: Path) -> None:
+    target = tmp_path / "report.html"
+    _cli("report", "--home", str(home_in_real_home), "--html", str(target))
+    html = target.read_text()
+    assert "text-transform" not in html
+    for text in ("Critical", "High", "Medium", "Low", "Fixed", "New", "Risk changed",
+                 "Unchanged", "Worst risk", "Score penalty"):  # fmt: skip
+        assert f">{text}<" in html, text
+    assert ">Risk Changed<" not in html
+    for heading in ("Before and after", "By source", "How to fix", "Good practice"):
+        assert f"<h2>{heading}</h2>" in html
+
+
 @posix_only
 def test_html_written_owner_only_and_warns(home_in_real_home: Path, tmp_path: Path) -> None:
     target = tmp_path / "report.html"

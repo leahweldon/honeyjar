@@ -61,8 +61,7 @@ code, .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.86em;
 }
 .eyebrow {
-  color: var(--accent); font-weight: 700; text-transform: uppercase;
-  letter-spacing: 0.08em; font-size: 0.75rem;
+  color: var(--accent); font-weight: 700; letter-spacing: 0.02em; font-size: 0.8rem;
 }
 .meta { color: var(--muted); margin-top: 2px; }
 header { margin-bottom: 24px; }
@@ -88,7 +87,7 @@ header { margin-bottom: 24px; }
 }
 .stat { border-radius: 10px; padding: 10px 12px; }
 .stat b { display: block; font-size: 1.4rem; line-height: 1.2; }
-.stat span { font-size: 0.8rem; text-transform: capitalize; }
+.stat span { font-size: 0.8rem; }
 .bar { display: flex; height: 10px; border-radius: 6px; overflow: hidden; background: var(--track); }
 .seg { display: block; }
 .r-critical { color: var(--critical); background: var(--critical-bg); }
@@ -107,7 +106,7 @@ header { margin-bottom: 24px; }
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
 th {
-  font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted);
+  font-size: 0.8rem; color: var(--muted);
   font-weight: 650;
 }
 tbody tr:nth-child(even) td { background: var(--surface-2); }
@@ -139,6 +138,11 @@ footer { color: var(--muted); font-size: 0.85rem; margin-top: 8px; }
   .card { break-inside: avoid; }
 }
 """.strip()
+
+
+def label(text: str) -> str:
+    """Sentence case: capitalise the first letter only."""
+    return text[:1].upper() + text[1:]
 
 
 def _e(text: object) -> str:
@@ -187,7 +191,7 @@ def _td(content: str, cls: str = "") -> str:
 
 def _hero(report: Report) -> str:
     stats = "".join(
-        f'<div class="stat r-{r.value}"><b>{report.counts[r]}</b><span>{_e(r.value)}</span></div>'
+        f'<div class="stat r-{r.value}"><b>{report.counts[r]}</b><span>{_e(label(r.value))}</span></div>'
         for r in reversed(Risk)
     )
     segments = "".join(f'<span class="seg r-{r.value}"></span>' for r in reversed(Risk))
@@ -232,10 +236,10 @@ def _diff(report: Report) -> str:
     cards = "".join(
         f'<div class="stat {cls}"><b>{len(items)}</b><span>{_e(label)}</span></div>'
         for label, items, cls in (
-            ("fixed", diff.fixed, "fixed"),
-            ("new", diff.new, "r-critical"),
-            ("risk changed", diff.risk_changed, "r-medium"),
-            ("unchanged", diff.unchanged, "neutral"),
+            ("Fixed", diff.fixed, "fixed"),
+            ("New", diff.new, "r-critical"),
+            ("Risk changed", diff.risk_changed, "r-medium"),
+            ("Unchanged", diff.unchanged, "neutral"),
         )
     )
     parts = [
