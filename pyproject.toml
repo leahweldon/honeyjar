@@ -87,6 +87,9 @@ addopts = [
     "--cov-report=term-missing",
     "--cov-fail-under=90",
 ]
+markers = [
+    "real_keychain: uses a real (temporary) OS keychain; opt in with HONEYJAR_KEYCHAIN_TESTS=1",
+]
 
 [tool.coverage.run]
 source = ["honeyjar"]
