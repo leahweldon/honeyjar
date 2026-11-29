@@ -277,6 +277,8 @@ It fixes three things:
   cooldown for npm, pnpm, Yarn, Bun, pip and uv, if they are configured.
 - **Shell history:** removes only the lines that contain detected secrets.
 
+The plan explains the trade-off of each package-manager setting and how to opt
+a project or package back in; see [docs/hardening.md](docs/hardening.md#trade-offs-and-opting-back-in).
 Anything that needs a login, a rotation or a judgement call is listed as advice
 and never automated.
 
@@ -340,6 +342,14 @@ Plan
 10   history       ~/.zsh_history               remove 2 lines (2, 3)        shell history keeps          yes, backed up
                                                                              secrets typed on the
                                                                              command line
+
+Trade-offs and how to opt back in
+  #3 npm. Trade-off: packages with a build step (native modules, node-gyp) will not build, and new releases, including urgent fixes, arrive 7 days late. Opt back in: one install: `npm install --ignore-scripts=false`; one package: `npm rebuild <pkg> --ignore-scripts=false`; one project: `ignore-scripts=false` in its .npmrc; skip the cooldown for some packages: `min-release-age-exclude[]=<pkg or glob>`.
+  #4 pnpm. Trade-off: dependencies with build scripts fail the install until approved, and new releases arrive 7 days late. Opt back in: `pnpm approve-builds <pkg>`, or `allowBuilds: {<pkg>: true}` in pnpm-workspace.yaml (pnpm 11; pnpm 10 used `onlyBuiltDependencies`); skip the cooldown: `minimumReleaseAgeExclude: [<pkg>]`.
+  #5 yarn. Trade-off: dependencies with postinstall scripts are not built, and new releases arrive a week late. Opt back in: `"dependenciesMeta": {"<pkg>": {"built": true}}` in the root package.json; exempt from the age gate: `npmPreapprovedPackages: [<pkg or glob>]` in the project's .yarnrc.yml.
+  #6 bun. Trade-off: new releases, including urgent fixes, arrive 7 days late. Opt back in: builds: `bun pm trust <pkg>` or `"trustedDependencies": [...]` in package.json (it replaces Bun's built-in list); cooldown: `minimumReleaseAgeExcludes = ["<pkg>"]` under [install], or `bun install --minimum-release-age-excludes <pkg>` for one install.
+  #7 pip. Trade-off: new releases, including urgent fixes, are invisible for 7 days; pip has no per-package exemption. Opt back in: one command: `pip install --uploaded-prior-to <ISO date> <pkg>` (the command line overrides pip.conf), or `pip install --isolated ...`, which ignores all user configuration including index settings.
+  #8 uv. Trade-off: new releases, including urgent fixes, are invisible for a week. Opt back in: exempt packages: `exclude-newer-package = { <pkg> = false }` in uv.toml or [tool.uv]; one command: `--exclude-newer-package <pkg>=false`; a project's own settings override the user uv.toml.
 
 Advice (not automated)
   Shell history: Keep secrets out of history: in zsh add `setopt HIST_IGNORE_SPACE` to ~/.zshrc, in bash add `HISTCONTROL=ignorespace` to ~/.bashrc, then start a command with a space to keep it out. Close other open shells after cleaning: a running shell can write its in-memory history back to the file.
