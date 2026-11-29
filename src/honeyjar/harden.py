@@ -1,0 +1,435 @@
+"""Plan, apply and undo hardening actions.
+
+The plan is derived from a scan and lists every change with its file, what
+changes, why, and whether it can be undone. Nothing changes until
+:func:`apply_actions` runs. Content edits are backed up (encrypted) first,
+recorded as pending, written atomically and then marked applied, so
+:func:`undo_run` can restore even an interrupted run.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+
+from honeyjar.advice import advice_for
+from honeyjar.backup import BackupError, Backups, Entry, Run
+from honeyjar.detectors.base import ScanContext, SourceFile
+from honeyjar.detectors.history import HistoryDetector
+from honeyjar.files import UnsafePathError, atomic_write, write_private
+from honeyjar.models import PathView, ScanResult
+from honeyjar.settings import TOOLS
+
+#: Folders that hold credentials and should be private to their owner.
+CREDENTIAL_DIRS = (
+    ".ssh", ".aws", ".docker", ".kube", ".honeyjar", ".gnupg", ".azure",
+    ".config/gh", ".config/gcloud",
+)  # fmt: skip
+DIR_MODE = 0o700
+FILE_MODE = 0o600
+
+ContentEdit = Callable[[bytes], bytes]
+
+
+class Kind(StrEnum):
+    PERMISSIONS = "permissions"
+    SETTINGS = "settings"
+    HISTORY = "history"
+
+
+@dataclass(frozen=True, slots=True)
+class Action:
+    id: int
+    kind: Kind
+    path: Path
+    change: str
+    reason: str
+    target_mode: int | None = None
+    edit: ContentEdit | None = None
+    #: Keyed hash of the content the plan was made from (content edits only).
+    planned_hash: str | None = None
+    #: Trade-offs and how to opt back in, shown with the action.
+    note: str | None = None
+
+    @property
+    def needs_backup(self) -> bool:
+        return self.edit is not None
+
+    @property
+    def undo(self) -> str:
+        return "honeyjar undo (encrypted backup)" if self.needs_backup else "honeyjar undo"
+
+
+@dataclass(frozen=True, slots=True)
+class AdviceItem:
+    title: str
+    text: str
+
+
+@dataclass
+class Plan:
+    actions: list[Action]
+    advice: list[AdviceItem]
+    result: ScanResult
+
+
+# --- planning ----------------------------------------------------------------
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+def _exposure(mode: int) -> str:
+    if mode & 0o007:
+        return "readable or writable by other users"
+    return "readable or writable by its group"
+
+
+def _inside(path: Path, home: Path) -> bool:
+    return path.is_relative_to(home) and not path.is_symlink()
+
+
+def history_lines(data: bytes, path: Path, ctx: ScanContext) -> list[int]:
+    """0-based indexes of history lines to remove: lines with secrets plus their entry.
+
+    A multi-line zsh/bash entry (trailing backslash) and a fish entry with its
+    indented metadata are removed whole.
+    """
+    lines = data.split(b"\n")
+    detector = HistoryDetector()
+    fish = path.name == "fish_history"
+    remove: set[int] = set()
+    for index, raw in enumerate(lines):
+        if not raw.strip():
+            continue
+        src = SourceFile("history", path, raw.decode("utf-8", errors="replace"), key=ctx.key)
+        detector.parse(src, ctx)
+        if not src.findings:
+            continue
+        first = last = index
+        if fish:
+            while first > 0 and lines[first].startswith(b"  "):
+                first -= 1
+            while last + 1 < len(lines) and lines[last + 1].startswith(b"  "):
+                last += 1
+        else:
+            while first > 0 and lines[first - 1].endswith(b"\\"):
+                first -= 1
+            while last + 1 < len(lines) and lines[last].endswith(b"\\"):
+                last += 1
+        remove.update(range(first, last + 1))
+    return sorted(remove)
+
+
+def _history_edit(path: Path, ctx: ScanContext) -> ContentEdit:
+    def edit(data: bytes) -> bytes:
+        drop = set(history_lines(data, path, ctx))
+        return b"\n".join(line for i, line in enumerate(data.split(b"\n")) if i not in drop)
+
+    return edit
+
+
+def _settings_edit(tool_edit: Callable[[str], tuple[str, list[str]]]) -> ContentEdit:
+    def edit(data: bytes) -> bytes:
+        return tool_edit(data.decode("utf-8"))[0].encode("utf-8")
+
+    return edit
+
+
+def _line_list(indexes: list[int]) -> str:
+    shown = ", ".join(str(i + 1) for i in indexes[:6])
+    return shown + (", …" if len(indexes) > 6 else "")
+
+
+def build_plan(result: ScanResult, ctx: ScanContext, hasher: Callable[[bytes], str]) -> Plan:
+    home = ctx.home
+    view = PathView(home, ctx.real_home)
+    actions: list[Action] = []
+    advice: list[AdviceItem] = []
+
+    def add(kind: Kind, path: Path, change: str, reason: str, **extra: object) -> None:
+        actions.append(Action(len(actions) + 1, kind, path, change, reason, **extra))  # type: ignore[arg-type]
+
+    # Permissions: credential folders, then files with findings.
+    for rel in CREDENTIAL_DIRS:
+        folder = home / rel
+        if folder.is_dir() and not folder.is_symlink() and (mode := _mode(folder)) & 0o077:
+            add(Kind.PERMISSIONS, folder, f"chmod 700 (now {mode:03o})",
+                f"credential folder is {_exposure(mode)}", target_mode=DIR_MODE)  # fmt: skip
+    outside: set[str] = set()
+    linked: set[str] = set()
+    for path in sorted({f.path for f in result.findings}):
+        if not path.is_relative_to(home):
+            outside.add(view.show(path))
+            continue
+        if path.is_symlink():
+            linked.add(view.show(path))
+            continue
+        if path.is_file() and (mode := _mode(path)) & 0o077:
+            add(Kind.PERMISSIONS, path, f"chmod 600 (now {mode:03o})",
+                f"credential file is {_exposure(mode)}", target_mode=FILE_MODE)  # fmt: skip
+    if outside:
+        advice.append(AdviceItem(
+            "Files outside the scanned home",
+            "honeyjar only changes files inside the home directory. Review these yourself: "
+            + ", ".join(sorted(outside)),
+        ))  # fmt: skip
+    if linked:
+        advice.append(AdviceItem(
+            "Symlinked credential files",
+            "honeyjar does not change files through symlinks. Check the permissions of the "
+            "files these point to: " + ", ".join(sorted(linked)),
+        ))  # fmt: skip
+
+    # Package-manager settings, only for tools that are configured.
+    for tool in TOOLS:
+        for rel in tool.paths:
+            path = home / rel
+            if not os.path.lexists(path):
+                continue
+            shown = view.show(path)
+            if path.is_symlink() or not path.is_file():
+                advice.append(AdviceItem(
+                    f"{tool.tool} settings",
+                    f"{shown} is a symlink or not a regular file, so honeyjar will not edit it. "
+                    f"Make the change in the file it points to: {tool.reason}.",
+                ))  # fmt: skip
+                break
+            data = path.read_bytes()
+            try:
+                _, changes = tool.edit(data.decode("utf-8"))
+            except Exception as exc:  # parser errors vary; content is never shown
+                advice.append(AdviceItem(
+                    f"{tool.tool} settings",
+                    f"{shown} could not be parsed ({type(exc).__name__}); edit it by hand.",
+                ))  # fmt: skip
+                break
+            if changes:
+                add(Kind.SETTINGS, path, "set " + ", ".join(changes),
+                    f"{tool.tool}: {tool.reason}", edit=_settings_edit(tool.edit),
+                    planned_hash=hasher(data), note=tool.note)  # fmt: skip
+            break
+
+    # Shell history: lines that contain detected secrets.
+    history_files = sorted({f.path for f in result.findings if f.source == "history"})
+    for path in history_files:
+        if not _inside(path, home) or not path.is_file():
+            continue
+        data = path.read_bytes()
+        lines = history_lines(data, path, ctx)
+        if lines:
+            noun = "line" if len(lines) == 1 else "lines"
+            add(Kind.HISTORY, path, f"remove {len(lines)} {noun} ({_line_list(lines)})",
+                "shell history keeps secrets typed on the command line",
+                edit=_history_edit(path, ctx), planned_hash=hasher(data))  # fmt: skip
+
+    advice += _advice(result, ctx, bool(history_files))
+    return Plan(actions, advice, result)
+
+
+def _advice(result: ScanResult, ctx: ScanContext, has_history: bool) -> list[AdviceItem]:
+    items: list[AdviceItem] = []
+    if has_history:
+        items.append(AdviceItem(
+            "Shell history",
+            "Keep secrets out of history: in zsh add `setopt HIST_IGNORE_SPACE` to ~/.zshrc, "
+            "in bash add `HISTCONTROL=ignorespace` to ~/.bashrc, then start a command with a "
+            "space to keep it out. Close other open shells after cleaning: a running shell can "
+            "write its in-memory history back to the file.",
+        ))  # fmt: skip
+    if any(os.path.lexists(ctx.home / p) for p in TOOLS[4].paths):
+        items.append(AdviceItem(
+            "pip builds",
+            "Building a source distribution runs its code. `only-binary = :all:` in pip.conf "
+            "refuses source builds, but packages without wheels will then fail to install.",
+        ))  # fmt: skip
+    if os.path.lexists(ctx.home / TOOLS[5].paths[0]):
+        items.append(AdviceItem(
+            "uv builds",
+            "`no-build = true` in uv.toml refuses to build source distributions; packages "
+            "without wheels will then fail to install.",
+        ))  # fmt: skip
+    counts = Counter(f.credential_type for f in result.findings)
+    worst = {t: max(f.risk.rank for f in result.findings if f.credential_type == t) for t in counts}
+    for kind in sorted(counts, key=lambda t: (-worst[t], -counts[t], t)):
+        items.append(AdviceItem(f"{kind} ({counts[kind]})", advice_for(kind)))
+    return items
+
+
+def select(actions: Sequence[Action], only: str | None) -> list[Action]:
+    """Actions chosen by ``--only`` (``1,3,5-7``); all of them when None."""
+    if only is None:
+        return list(actions)
+    wanted: set[int] = set()
+    for part in only.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        low, sep, high = part.partition("-")
+        try:
+            start, end = int(low), int(high) if sep else int(low)
+        except ValueError:
+            raise ValueError(f"not an action number or range: {part!r}") from None
+        wanted.update(range(start, end + 1))
+    known = {a.id for a in actions}
+    unknown = sorted(wanted - known)
+    if unknown:
+        raise ValueError(f"no such action: {', '.join(map(str, unknown))}")
+    return [a for a in actions if a.id in wanted]
+
+
+# --- apply -------------------------------------------------------------------
+
+
+@dataclass
+class ApplyResult:
+    run: Run | None
+    applied: list[Action] = field(default_factory=list)
+    skipped: list[tuple[Action, str]] = field(default_factory=list)
+
+
+def _reason(exc: Exception) -> str:
+    if isinstance(exc, BackupError | UnsafePathError):
+        return str(exc)
+    return type(exc).__name__
+
+
+def apply_actions(
+    actions: Sequence[Action], ctx: ScanContext, backups: Backups, *, now: datetime | None = None
+) -> ApplyResult:
+    outcome = ApplyResult(run=None)
+    for action in actions:
+        try:
+            if outcome.run is None:
+                outcome.run = backups.start_run(now)
+            done = _apply_one(action, ctx, backups, outcome.run)
+        except (OSError, BackupError) as exc:
+            outcome.skipped.append((action, _reason(exc)))
+            continue
+        if done is None:
+            outcome.applied.append(action)
+        else:
+            outcome.skipped.append((action, done))
+    if outcome.run is not None and not outcome.run.entries:
+        _discard(outcome.run)
+        outcome.run = None
+    return outcome
+
+
+def _discard(run: Run) -> None:
+    for path in sorted(run.directory.rglob("*"), reverse=True):
+        path.rmdir() if path.is_dir() else path.unlink()
+    run.directory.rmdir()
+
+
+def _apply_one(action: Action, ctx: ScanContext, backups: Backups, run: Run) -> str | None:
+    """Apply one action. Returns None on success or the reason it was skipped."""
+    path = action.path
+    rel = path.relative_to(ctx.home).as_posix()
+    if path.is_symlink():
+        return "is a symlink"
+    current_mode = _mode(path)
+    if action.kind is Kind.PERMISSIONS:
+        assert action.target_mode is not None  # noqa: S101 - set for every permission action
+        if current_mode == action.target_mode:
+            return "already done"
+        entry = Entry(len(run.entries), rel, action.kind.value, action.change,
+                      current_mode, action.target_mode)  # fmt: skip
+        run.entries.append(entry)
+        run.save()
+        path.chmod(action.target_mode)
+    else:
+        assert action.edit is not None  # noqa: S101 - set for every content action
+        data = path.read_bytes()
+        if backups.hash(data) != action.planned_hash:
+            return "changed since the plan was made; run honeyjar harden again"
+        new = action.edit(data)
+        if new == data:
+            return "already done"
+        entry = Entry(len(run.entries), rel, action.kind.value, action.change, current_mode,
+                      current_mode, backups.hash(data), backups.hash(new))  # fmt: skip
+        backups.store_original(run, entry, data)
+        run.entries.append(entry)
+        run.save()
+        atomic_write(path, new)
+    entry.state = "applied"
+    run.save()
+    return None
+
+
+# --- undo --------------------------------------------------------------------
+
+
+@dataclass
+class UndoResult:
+    restored: list[Entry] = field(default_factory=list)
+    refused: list[tuple[Entry, str]] = field(default_factory=list)
+
+
+def undo_run(
+    run: Run, home: Path, backups: Backups, *, force: bool = False, now: datetime | None = None
+) -> UndoResult:
+    """Restore a run's files in reverse order.
+
+    Refuses files that changed since the run unless ``force``. Entries left
+    pending by an interrupted run are restored only if they were changed.
+    """
+    outcome = UndoResult()
+    for entry in reversed(run.entries):
+        if entry.state == "restored":
+            continue
+        try:
+            problem = _undo_one(entry, run, home, backups, force=force)
+        except (OSError, BackupError) as exc:
+            problem = _reason(exc)
+        if problem is None:
+            entry.state = "restored"
+            outcome.restored.append(entry)
+        else:
+            outcome.refused.append((entry, problem))
+        run.save()
+    if all(e.state == "restored" for e in run.entries):
+        run.status = "undone"
+        run.undone_at = (now or datetime.now(UTC)).astimezone(UTC).replace(microsecond=0)
+        run.save()
+    return outcome
+
+
+def _undo_one(entry: Entry, run: Run, home: Path, backups: Backups, *, force: bool) -> str | None:
+    path = home / entry.path
+    exists = os.path.lexists(path)
+    if exists and path.is_symlink():
+        return "is now a symlink"
+    if entry.backup is None:
+        if not exists:
+            return "no longer exists"
+        current = _mode(path)
+        if current != entry.applied_mode:
+            if entry.state == "pending" and current == entry.original_mode:
+                return None  # interrupted before the change
+            if not force:
+                return f"permissions changed since (now {current:03o}); use --force"
+        path.chmod(entry.original_mode)
+        return None
+    original = backups.read_original(run, entry)
+    if not exists:
+        if not force:
+            return "no longer exists; use --force to recreate it"
+        write_private(path, "", exclusive=True)
+        atomic_write(path, original, mode=entry.original_mode)
+        return None
+    current_hash = backups.hash(path.read_bytes())
+    if current_hash == entry.original_hash:
+        path.chmod(entry.original_mode)
+        return None  # never changed (interrupted) or already restored
+    if current_hash != entry.applied_hash and not force:
+        return "changed since honeyjar harden; use --force to overwrite"
+    atomic_write(path, original, mode=entry.original_mode)
+    return None

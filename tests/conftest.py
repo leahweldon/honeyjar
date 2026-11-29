@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from honeyjar import keychain
+
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 FAKE_HOME_SRC = FIXTURES_DIR / "fake_home"
 FAKE_HOME_MANIFEST = FIXTURES_DIR / "fake_home_manifest.json"
@@ -64,6 +66,26 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(socket.socket, "connect", refuse)
     monkeypatch.setattr(socket.socket, "connect_ex", refuse)
+
+
+@pytest.fixture(autouse=True)
+def memory_keychain(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> keychain.MemoryStore:
+    """Replace the OS keychain with an in-memory store.
+
+    Keychain commands are blocked unless a test is marked ``real_keychain``
+    (opt-in integration tests that use a temporary keychain).
+    """
+    store = keychain.MemoryStore()
+    if request.node.get_closest_marker("real_keychain") is None:
+        monkeypatch.setattr(keychain, "default_store", lambda: store)
+
+        def refuse(argv: list[str], _stdin: str | None) -> None:
+            raise RuntimeError(f"keychain command blocked in tests: {argv[0]}")
+
+        monkeypatch.setattr(keychain, "_run", refuse)
+    return store
 
 
 @pytest.fixture

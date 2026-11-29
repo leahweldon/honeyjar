@@ -116,7 +116,7 @@ def test_table_output(fake_home: Path) -> None:
     result = _cli("--home", str(fake_home))
     assert result.exit_code == 1
     text = _plain(result)
-    assert "33 findings in 25 files: 15 critical, 16 high, 2 medium, 0 low." in text
+    assert "33 findings in 26 files: 15 critical, 16 high, 2 medium, 0 low." in text
     assert "npm / Yarn" in text
     assert "~/.npmrc:2" in text
     assert "Good practice:" in text

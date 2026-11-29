@@ -1,0 +1,4 @@
+# Bun global settings
+[install]
+# Pin exact versions when adding packages
+exact = true

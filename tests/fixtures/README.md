@@ -14,6 +14,9 @@ Rules for fixture values:
 - `.docker/config.json` stores `fake-dev:FAKE-docker-registry-password-0018`
   base64-encoded in its `auth` field, as Docker does.
 - `projects/webapp/.env.example` holds placeholders only and is a negative case.
+- `.bunfig.toml`, `.config/uv/uv.toml` and `.config/pnpm/config.yaml` hold no
+  secrets. They give `honeyjar harden` package-manager settings to change, with
+  comments that edits must keep.
 - `projects/api/.env.local` references `${GITHUB_TOKEN}` instead of a literal:
   good practice, not a finding.
 - The `fake_home` pytest fixture sets owner-only permissions on its copy, so

@@ -43,3 +43,9 @@ jobs:
 
       - name: Test
         run: uv run pytest
+
+      - name: Keychain integration tests (temporary keychain)
+        if: runner.os == 'macOS'
+        env:
+          HONEYJAR_KEYCHAIN_TESTS: "1"
+        run: uv run pytest tests/test_keychain_macos.py -m real_keychain --no-cov -rs -v

@@ -26,8 +26,11 @@ predictable places, and installing a package can run arbitrary code.
 | Threat | Mitigation |
 | --- | --- |
 | Plaintext secrets sitting in known locations | `scan` finds them; `report` shows what is exposed. |
-| Long-lived tokens readable by any process | `harden` moves supported secrets into the OS keychain. |
-| Install scripts running on `npm install` and similar | `harden` suggests or applies safer package-manager settings. |
+| Credentials readable by other local users | `harden` sets credential files to 600 and credential folders to 700. |
+| Long-lived tokens readable by any process | Planned: `harden` will move supported secrets into the OS keychain. Today it lists the logins and rotations to do. |
+| Install scripts running on `npm install` and similar | `harden` disables install scripts where the tool supports it and sets a 7-day release cooldown, so freshly published malicious versions are skipped. |
+| Secrets kept in shell history | `harden` removes the history lines that contain them and recommends ignore-space settings. |
+| honeyjar's own changes going wrong | Dry run by default, confirmation per change, atomic edits, encrypted backups with the key in the OS keychain, and `honeyjar undo`. |
 | Silent harvesting | `tripwire` plants decoys; reading one raises a local alert, so you know to rotate. |
 | honeyjar itself leaking secrets | No network access, redacted output only, no secret values in reports or logs. |
 | A shared report or snapshot used to guess secrets | Fingerprints are HMAC-SHA256 with a per-machine key that never leaves the machine, so guesses cannot be checked offline. |

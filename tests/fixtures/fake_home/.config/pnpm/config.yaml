@@ -1,0 +1,4 @@
+# pnpm global settings
+storeDir: ~/.local/share/pnpm/store
+# Lets every dependency run install scripts
+dangerouslyAllowAllBuilds: true
