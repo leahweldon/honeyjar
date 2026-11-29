@@ -12,6 +12,7 @@ from honeyjar import __version__
 from honeyjar.cli import app, resolve_home
 
 COMMANDS = ["scan", "harden", "tripwire", "report"]
+STUBS = ["harden", "tripwire", "report"]
 
 runner = CliRunner()
 
@@ -41,7 +42,7 @@ def test_command_help_documents_home(command: str) -> None:
     assert "--home" in output(result)
 
 
-@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize("command", STUBS)
 def test_command_uses_explicit_home(command: str, fake_home: Path) -> None:
     result = runner.invoke(app, [command, "--home", str(fake_home)])
     assert result.exit_code == 0, output(result)
@@ -49,7 +50,7 @@ def test_command_uses_explicit_home(command: str, fake_home: Path) -> None:
     assert f"Target home: {fake_home.resolve()}" in output(result)
 
 
-@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize("command", STUBS)
 def test_command_reads_home_from_env(
     command: str, fake_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -59,7 +60,7 @@ def test_command_reads_home_from_env(
     assert f"Target home: {fake_home.resolve()}" in output(result)
 
 
-@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize("command", STUBS)
 def test_command_defaults_to_user_home(command: str, sandbox_home: Path) -> None:
     result = runner.invoke(app, [command])
     assert result.exit_code == 0, output(result)
@@ -85,7 +86,7 @@ def test_resolve_home(sandbox_home: Path, fake_home: Path) -> None:
 
 def test_module_entry_point(fake_home: Path) -> None:
     result = subprocess.run(  # noqa: S603
-        [sys.executable, "-m", "honeyjar", "scan", "--home", str(fake_home)],
+        [sys.executable, "-m", "honeyjar", "report", "--home", str(fake_home)],
         capture_output=True,
         text=True,
         check=False,

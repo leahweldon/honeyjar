@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Annotated
 
@@ -10,6 +11,11 @@ from rich.console import Console
 from rich.markup import escape
 
 from honeyjar import __version__
+from honeyjar.detectors.base import ScanContext
+from honeyjar.discovery import DEFAULT_MAX_DEPTH, DiscoveryLimits
+from honeyjar.models import Risk
+from honeyjar.output import render_json, render_table
+from honeyjar.scanner import run_scan, source_titles
 
 app = typer.Typer(
     name="honeyjar",
@@ -68,10 +74,49 @@ def _not_implemented(command: str, home: Path) -> None:
     console.print(f"Target home: {escape(str(home))}")
 
 
+RootOption = Annotated[
+    list[Path] | None,
+    typer.Option(
+        "--root",
+        help="Directory to search for .env files. Repeatable. Defaults to the home directory.",
+        exists=True,
+        file_okay=False,
+        dir_okay=True,
+        resolve_path=True,
+        show_default=False,
+    ),
+]
+
+
 @app.command()
-def scan(home: HomeOption = None) -> None:
-    """Find plaintext credentials where supply-chain malware looks for them."""
-    _not_implemented("scan", resolve_home(home))
+def scan(
+    home: HomeOption = None,
+    roots: RootOption = None,
+    max_depth: Annotated[
+        int, typer.Option("--max-depth", min=0, help="How deep to search roots for .env files.")
+    ] = DEFAULT_MAX_DEPTH,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Print machine-readable JSON instead of a table.")
+    ] = False,
+    min_risk: Annotated[
+        Risk,
+        typer.Option("--min-risk", case_sensitive=False, help="Hide findings below this level."),
+    ] = Risk.LOW,
+) -> None:
+    """Find plaintext credentials where supply-chain malware looks for them.
+
+    Exits with status 1 if any critical finding exists, for use in CI.
+    """
+    ctx = ScanContext.create(
+        resolve_home(home), roots=roots, limits=DiscoveryLimits(max_depth=max_depth)
+    )
+    result = run_scan(ctx)
+    if json_output:
+        sys.stdout.write(render_json(result, min_risk=min_risk) + "\n")
+    else:
+        render_table(result, console, min_risk=min_risk, titles=source_titles())
+    if result.has_critical:
+        raise typer.Exit(code=1)
 
 
 @app.command()
