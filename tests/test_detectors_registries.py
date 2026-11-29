@@ -6,8 +6,7 @@ from honeyjar.detectors.cargo import CargoDetector
 from honeyjar.detectors.gem import GemDetector
 from honeyjar.detectors.npm import NpmDetector
 from honeyjar.detectors.pypi import PypiDetector
-from honeyjar.redact import fingerprint
-from tests.helpers import run, summary
+from tests.helpers import fp, run, summary
 
 
 def test_npmrc_keys(tmp_path: Path) -> None:
@@ -33,7 +32,7 @@ def test_npmrc_keys(tmp_path: Path) -> None:
         ("npm basic auth", "critical", 4),
         ("npm password", "critical", 5),
     ]
-    assert report.findings[1].fingerprint == fingerprint("FAKE-npm-0002")
+    assert report.findings[1].fingerprint == fp(tmp_path, "FAKE-npm-0002")
     [note] = report.notes
     assert (note.line, "${NPM_TOKEN}" in note.message) == (7, True)
 

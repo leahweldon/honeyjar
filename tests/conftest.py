@@ -73,7 +73,8 @@ def fake_home(tmp_path: Path) -> Path:
     Fixed permissions keep expected risk levels independent of the checkout's umask.
     """
     home = tmp_path / "home"
-    shutil.copytree(FAKE_HOME_SRC, home)
+    # A local run against the fixture may have left a key there; never copy it.
+    shutil.copytree(FAKE_HOME_SRC, home, ignore=shutil.ignore_patterns(".honeyjar"))
     for path in home.rglob("*"):
         path.chmod(0o700 if path.is_dir() else 0o600)
     home.chmod(0o700)

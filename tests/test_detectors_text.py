@@ -8,8 +8,7 @@ from honeyjar.detectors.base import ScanContext
 from honeyjar.detectors.dotenv import DotenvDetector
 from honeyjar.detectors.history import HistoryDetector
 from honeyjar.discovery import DiscoveryLimits
-from honeyjar.redact import fingerprint
-from tests.helpers import run, summary, write_files
+from tests.helpers import fp, run, summary, write_files
 
 
 def test_dotenv_secrets_placeholders_and_references(tmp_path: Path) -> None:
@@ -45,7 +44,7 @@ def test_dotenv_uses_configured_roots_and_reports_truncation(tmp_path: Path) -> 
     home = write_files(tmp_path / "home", {"a/.env": "API_KEY=FAKE-home-0001\n"})
     work = write_files(tmp_path / "work", {"b/.env": "API_KEY=FAKE-work-0002\n"})
     report = DotenvDetector().scan(ScanContext.create(home, roots=[work]))
-    assert [f.fingerprint for f in report.findings] == [fingerprint("FAKE-work-0002")]
+    assert [f.fingerprint for f in report.findings] == [fp(home, "FAKE-work-0002")]
 
     limited = ScanContext.create(home, limits=DiscoveryLimits(max_entries=1))
     report = DotenvDetector().scan(limited)
@@ -129,4 +128,4 @@ def test_ai_tool_configs(tmp_path: Path) -> None:
         ("openai api key", "high", 1),
     ]
     assert "${API_KEY}" in report.notes[0].message
-    assert fingerprint("FAKE-user-id") not in {f.fingerprint for f in report.findings}
+    assert fp(tmp_path, "FAKE-user-id") not in {f.fingerprint for f in report.findings}

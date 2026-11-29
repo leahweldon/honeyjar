@@ -30,6 +30,7 @@ predictable places, and installing a package can run arbitrary code.
 | Install scripts running on `npm install` and similar | `harden` suggests or applies safer package-manager settings. |
 | Silent harvesting | `tripwire` plants decoys; reading one raises a local alert, so you know to rotate. |
 | honeyjar itself leaking secrets | No network access, redacted output only, no secret values in reports or logs. |
+| A shared report or snapshot used to guess secrets | Fingerprints are HMAC-SHA256 with a per-machine key that never leaves the machine, so guesses cannot be checked offline. |
 
 ## What honeyjar does not defend against
 
@@ -45,6 +46,10 @@ predictable places, and installing a package can run arbitrary code.
 - **Secrets outside the scanned locations**, such as browser sessions,
   password managers, CI systems and cloud consoles.
 - **Malicious code itself.** honeyjar does not inspect packages or block installs.
+- **Someone with your fingerprint key.** Anyone who can read
+  `~/.honeyjar/key` and a report can test guesses against its fingerprints.
+  That requires access to your home directory, where the secrets themselves
+  usually are.
 
 ## What `scan` does not look at
 

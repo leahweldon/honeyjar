@@ -34,7 +34,11 @@ REAL_TOKEN_PATTERNS = [
 
 
 def _fixture_files() -> list[Path]:
-    return sorted(p for p in FAKE_HOME_SRC.rglob("*") if p.is_file())
+    return sorted(
+        p
+        for p in FAKE_HOME_SRC.rglob("*")
+        if p.is_file() and ".honeyjar" not in p.relative_to(FAKE_HOME_SRC).parts
+    )
 
 
 def test_every_planted_secret_is_fake_and_present(planted_secrets: list[PlantedSecret]) -> None:

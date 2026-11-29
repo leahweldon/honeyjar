@@ -89,9 +89,13 @@ class Finding:
         line: int | None,
         risk: Risk,
         reason: str,
+        key: bytes | None = None,
     ) -> Finding:
-        """Build a finding from a raw value. Only the redacted form is kept."""
-        redacted = redact(secret, kind=credential_type, location=str(path))
+        """Build a finding from a raw value. Only the redacted form is kept.
+
+        With ``key`` (the per-machine fingerprint key) the fingerprint is an HMAC.
+        """
+        redacted = redact(secret, kind=credential_type, location=str(path), key=key)
         return cls(
             source=source,
             credential_type=credential_type,
@@ -167,6 +171,8 @@ class ScanResult:
     real_home: Path | None = None
     #: How to name the scanned home in output (see :func:`home_label`).
     home_label: str = "~"
+    #: Public identifier of the fingerprint key (see honeyjar.keys.key_id).
+    key_id: str = ""
     findings: list[Finding] = field(default_factory=list)
     notes: list[Note] = field(default_factory=list)
     issues: list[Issue] = field(default_factory=list)

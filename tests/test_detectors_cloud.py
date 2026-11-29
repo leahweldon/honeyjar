@@ -6,8 +6,7 @@ from pathlib import Path
 from honeyjar.detectors.aws import AwsDetector
 from honeyjar.detectors.azure import AzureDetector
 from honeyjar.detectors.gcloud import GcloudDetector
-from honeyjar.redact import fingerprint
-from tests.helpers import pem, run, summary
+from tests.helpers import fp, pem, run, summary
 
 
 def test_aws_credentials_and_config(tmp_path: Path) -> None:
@@ -34,7 +33,7 @@ def test_aws_credentials_and_config(tmp_path: Path) -> None:
         ("aws session token", "high", 8),
         ("aws secret access key", "critical", 5),
     ]
-    assert fingerprint("FAKE-ID-0001") not in {f.fingerprint for f in report.findings}
+    assert fp(tmp_path, "FAKE-ID-0001") not in {f.fingerprint for f in report.findings}
     [note] = report.notes
     assert "credential_process" in note.message
     assert note.line == 2
@@ -84,7 +83,7 @@ def test_gcloud_authorized_user_and_service_account(tmp_path: Path) -> None:
         ("oauth client secret", "medium", 3),
         ("gcp service account key", "critical", 3),
     ]
-    assert report.findings[2].fingerprint == fingerprint(key)
+    assert report.findings[2].fingerprint == fp(tmp_path, key)
 
 
 def test_azure_caches(tmp_path: Path) -> None:
@@ -115,7 +114,7 @@ def test_azure_caches(tmp_path: Path) -> None:
         ("azure service principal secret", "critical"),
         ("azure service principal secret", "critical"),
     ]
-    assert fingerprint("FAKE-az-identity") not in {f.fingerprint for f in report.findings}
+    assert fp(tmp_path, "FAKE-az-identity") not in {f.fingerprint for f in report.findings}
 
 
 def test_azure_unexpected_shape(tmp_path: Path) -> None:

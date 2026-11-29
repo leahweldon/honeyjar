@@ -10,16 +10,43 @@ promises:
   imports no networking modules. If a networked feature is ever added it will
   be opt-in, off by default, and documented here before release.
 - **No secret values in output.** Findings show the secret type, its location,
-  at most the first 4 characters, and a truncated hash fingerprint. This
-  applies to terminal output, reports, logs and error messages.
+  at most the first 4 characters, and a keyed fingerprint (see below). This
+  applies to terminal output, JSON, snapshots, reports, logs and error messages.
 - **No local paths in output.** Paths are shown relative to the scanned home
   (`~/.npmrc`); your own home directory appears as `~` or `$HOME`, never as
   `/Users/<name>` or `/home/<name>`, so pasted output does not reveal your
   username.
 - **No copies.** honeyjar does not write secret values anywhere new, except
-  into the OS keychain when you ask `harden` to move them there.
+  into the OS keychain when you ask `harden` to move them there. Snapshots
+  (`scan --save`) and reports (`report --html`) hold only redacted metadata
+  and are written with owner-only permissions.
 
 A breach of any of these promises is a security bug.
+
+## Fingerprint key
+
+A fingerprint lets you recognise the same secret in different files and
+across scans without showing it. honeyjar computes it as HMAC-SHA256 of the
+secret with a random 256-bit key, truncated to 12 hex characters and shown as
+`hmac-sha256:…`.
+
+- The key is created on first use at `~/.honeyjar/key` (or
+  `<home>/.honeyjar/key` with `--home`), with mode 0600 in a 0700 folder.
+  honeyjar refuses to use the folder or the key file if either is a symlink,
+  and never prints or exports the key.
+- Because of the key, a fingerprint in a shared report, snapshot or JSON file
+  cannot be used to test guesses offline. Without a key, a short password's
+  fingerprint could be confirmed by hashing candidate passwords.
+- Fingerprints are stable on one machine and differ on every other machine.
+- Keep the key as private as the credentials themselves. Anyone who can read it
+  and a report can test guesses against that report's fingerprints, but anyone
+  who can read your home directory can usually read the secrets directly.
+- Deleting the key creates a new one on the next run. All fingerprints change,
+  and snapshots made before and after cannot be compared (honeyjar detects this
+  from the key ID stored in each snapshot). The key ID is itself an HMAC and
+  reveals nothing about the key.
+- Before keyed fingerprints, honeyjar used plain SHA-256 (`sha256:…`). Those
+  snapshots (schema 1) are no longer read.
 
 ## Reporting a vulnerability
 

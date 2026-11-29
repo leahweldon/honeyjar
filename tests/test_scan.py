@@ -16,10 +16,9 @@ from honeyjar.cli import app
 from honeyjar.detectors.base import Detector, ScanContext, SourceFile
 from honeyjar.models import Risk, ScanResult
 from honeyjar.output import summary_line
-from honeyjar.redact import fingerprint
 from honeyjar.scanner import run_scan
 from tests.conftest import PlantedIdentifier, PlantedSecret
-from tests.helpers import write_files
+from tests.helpers import fp, write_files
 
 runner = CliRunner()
 
@@ -41,7 +40,7 @@ def test_every_planted_secret_found_exactly_once(
 ) -> None:
     result = _scan(fake_home)
     for secret in planted_secrets:
-        matches = [f for f in result.findings if f.fingerprint == fingerprint(secret.value)]
+        matches = [f for f in result.findings if f.fingerprint == fp(fake_home, secret.value)]
         assert len(matches) == 1, secret.value
         [finding] = matches
         assert (finding.credential_type, finding.risk.value) == (secret.type, secret.risk), (
@@ -60,7 +59,7 @@ def test_no_other_findings(
     assert len(result.findings) == len(planted_secrets)
     flagged = {f.fingerprint for f in result.findings}
     for ident in planted_identifiers:
-        assert fingerprint(ident.value) not in flagged
+        assert fp(fake_home, ident.value) not in flagged
     assert result.issues == []
 
 
@@ -127,8 +126,8 @@ def test_table_output(fake_home: Path) -> None:
 def test_json_output(fake_home: Path, planted_secrets: list[PlantedSecret]) -> None:
     result = _cli("--home", str(fake_home), "--json")
     assert result.exit_code == 1
-    data = json.loads(result.output)
-    assert data["schema_version"] == 1
+    data = json.loads(result.stdout)
+    assert data["schema_version"] == 2
     assert data["home"] == str(fake_home)  # outside the real home, so shown as is
     assert data["summary"]["findings"] == len(planted_secrets)
     assert data["summary"]["by_risk"] == {"low": 0, "medium": 2, "high": 16, "critical": 15}
@@ -139,13 +138,14 @@ def test_json_output(fake_home: Path, planted_secrets: list[PlantedSecret]) -> N
         "risk", "reason", "preview", "fingerprint",
     }  # fmt: skip
     assert first["path"] == "~/.npmrc"
+    assert first["fingerprint"].startswith("hmac-sha256:")
     assert data["notes"][0]["line"] == 2
 
 
 @pytest.mark.parametrize(("min_risk", "shown"), [("low", 33), ("high", 31), ("critical", 15)])
 def test_min_risk_filters(fake_home: Path, min_risk: str, shown: int) -> None:
     result = _cli("--home", str(fake_home), "--json", "--min-risk", min_risk)
-    data = json.loads(result.output)
+    data = json.loads(result.stdout)
     assert len(data["findings"]) == data["summary"]["shown"] == shown
     assert {f["risk"] for f in data["findings"]} <= {
         r.value for r in Risk if r.rank >= Risk(min_risk).rank
@@ -182,7 +182,7 @@ def test_roots_and_max_depth(tmp_path: Path) -> None:
         {".env": "API_KEY=FAKE-scan-0003\n", "deep/er/.env": "API_KEY=FAKE-scan-0004\n"},
     )
     data = json.loads(
-        _cli("--home", str(home), "--root", str(work), "--max-depth", "0", "--json").output
+        _cli("--home", str(home), "--root", str(work), "--max-depth", "0", "--json").stdout
     )
     assert [f["path"] for f in data["findings"]] == [str(work / ".env")]
 
@@ -242,7 +242,7 @@ def test_output_never_reveals_the_real_home(sandbox_home: Path, fake_home: Path)
     assert "Scanned ~/projects/fake_home (shown as ~)" in text
     assert "~/.npmrc:2" in text
     assert "$HOME/work/.env:1" in text
-    data = json.loads(_cli("--home", str(home), "--json").output)
+    data = json.loads(_cli("--home", str(home), "--json").stdout)
     assert data["home"] == "~/projects/fake_home"
     assert data["findings"][0]["path"] == "~/.npmrc"
 

@@ -20,6 +20,7 @@ from typing import ClassVar
 
 from honeyjar.discovery import DiscoveryLimits
 from honeyjar.heuristics import EnvReference, SecretMatch, classify_value
+from honeyjar.keys import load_or_create_key
 from honeyjar.models import Finding, Issue, Note, Risk, home_label
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
@@ -34,6 +35,8 @@ class ScanContext:
     #: The user's own home, used only to keep it out of displayed paths.
     real_home: Path | None = None
     label: str = "~"
+    #: Per-machine fingerprint key (see honeyjar.keys).
+    key: bytes | None = None
 
     @classmethod
     def create(
@@ -44,9 +47,16 @@ class ScanContext:
         *,
         typed_home: Path | None = None,
         real_home: Path | None = None,
+        key: bytes | None = None,
     ) -> ScanContext:
-        """Resolve paths. ``typed_home`` is ``--home`` as the user wrote it, for display."""
+        """Resolve paths and load the fingerprint key.
+
+        ``typed_home`` is ``--home`` as the user wrote it, for display. Without
+        ``key``, the key at ``<home>/.honeyjar/key`` is loaded or created.
+        """
         home = home.resolve()
+        if key is None:
+            key, _ = load_or_create_key(home)
         real = (real_home or Path.home()).resolve()
         resolved = tuple(dict.fromkeys(r.resolve() for r in roots or ())) or (home,)
         return cls(
@@ -55,6 +65,7 @@ class ScanContext:
             limits=limits or DiscoveryLimits(),
             real_home=real,
             label=home_label(typed_home, home, real),
+            key=key,
         )
 
     def allowed(self, path: Path) -> bool:
@@ -91,6 +102,7 @@ class SourceFile:
     source: str
     path: Path
     text: str
+    key: bytes | None = None
     findings: list[Finding] = field(default_factory=list)
     notes: list[Note] = field(default_factory=list)
 
@@ -129,6 +141,7 @@ class SourceFile:
                 line=line,
                 risk=risk,
                 reason=reason,
+                key=self.key,
             )
         )
 
@@ -210,7 +223,7 @@ class Detector(ABC):
             )
             return
         report.files += 1
-        src = SourceFile(self.name, path, data.decode("utf-8", errors="replace"))
+        src = SourceFile(self.name, path, data.decode("utf-8", errors="replace"), key=ctx.key)
         try:
             self.parse(src, ctx)
         except Exception as exc:

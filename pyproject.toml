@@ -60,6 +60,8 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+# HTML and CSS templates read better unwrapped.
+"src/honeyjar/html_report.py" = ["E501"]
 "tests/**" = [
     "S101",   # assert is how pytest works
     "S105",   # fixture values look like hardcoded passwords

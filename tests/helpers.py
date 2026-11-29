@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from honeyjar.detectors.base import Detector, DetectorReport, ScanContext
+from honeyjar.keys import load_or_create_key
+from honeyjar.redact import fingerprint
 
 
 def write_files(home: Path, files: dict[str, str | bytes], mode: int = 0o600) -> Path:
@@ -22,6 +24,12 @@ def write_files(home: Path, files: dict[str, str | bytes], mode: int = 0o600) ->
 
 def run(detector: Detector, home: Path, files: dict[str, str | bytes]) -> DetectorReport:
     return detector.scan(ScanContext.create(write_files(home, files)))
+
+
+def fp(home: Path, value: str) -> str:
+    """The fingerprint ``value`` gets when scanning ``home`` (keyed with its key)."""
+    key, _ = load_or_create_key(home.resolve())
+    return fingerprint(value, key=key)
 
 
 def summary(report: DetectorReport) -> list[tuple[str, str, int | None]]:

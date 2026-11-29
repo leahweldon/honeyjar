@@ -12,7 +12,7 @@ from honeyjar import __version__
 from honeyjar.cli import app, resolve_home
 
 COMMANDS = ["scan", "harden", "tripwire", "report"]
-STUBS = ["harden", "tripwire", "report"]
+STUBS = ["harden", "tripwire"]
 
 runner = CliRunner()
 
@@ -87,7 +87,7 @@ def test_resolve_home(sandbox_home: Path, fake_home: Path) -> None:
 
 def test_module_entry_point(fake_home: Path) -> None:
     result = subprocess.run(  # noqa: S603
-        [sys.executable, "-m", "honeyjar", "report", "--home", str(fake_home)],
+        [sys.executable, "-m", "honeyjar", "harden", "--home", str(fake_home)],
         capture_output=True,
         text=True,
         check=False,

@@ -11,6 +11,7 @@ from honeyjar.detectors.base import Detector, ScanContext, SourceFile, permissio
 from honeyjar.models import Risk
 
 SECRET = "FAKE-base-secret-value-0001"
+TEST_KEY = bytes(32)
 
 
 class LineDetector(Detector):
@@ -154,7 +155,7 @@ def test_context_defaults_and_roots(tmp_path: Path) -> None:
     assert ctx.roots == (tmp_path.resolve(),)
     other = tmp_path / "other"
     other.mkdir()
-    ctx = ScanContext.create(tmp_path / "home", roots=[other, other])
+    ctx = ScanContext.create(tmp_path / "home", roots=[other, other], key=TEST_KEY)
     assert ctx.roots == (other.resolve(),)
     assert ctx.allowed(other / "x")
 
@@ -178,6 +179,6 @@ def test_expand_user_stays_in_scanned_home(tmp_path: Path, raw: str, expected: s
 
 
 def test_expand_user_absolute(tmp_path: Path) -> None:
-    ctx = ScanContext.create(tmp_path / "home")
+    ctx = ScanContext.create(tmp_path / "home", key=TEST_KEY)
     assert ctx.expand_user(str(ctx.home / "k")) == ctx.home / "k"
     assert ctx.expand_user("/etc/ssh/key") is None

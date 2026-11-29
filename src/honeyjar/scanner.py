@@ -7,6 +7,7 @@ from pathlib import Path
 
 from honeyjar.detectors import Detector, all_detectors
 from honeyjar.detectors.base import ScanContext
+from honeyjar.keys import key_id
 from honeyjar.models import Finding, ScanResult
 
 
@@ -18,7 +19,12 @@ def run_scan(ctx: ScanContext, detectors: Sequence[Detector] | None = None) -> S
     """
     detectors = list(detectors) if detectors is not None else all_detectors()
     order = {d.name: i for i, d in enumerate(detectors)}
-    result = ScanResult(home=ctx.home, real_home=ctx.real_home, home_label=ctx.label)
+    result = ScanResult(
+        home=ctx.home,
+        real_home=ctx.real_home,
+        home_label=ctx.label,
+        key_id=key_id(ctx.key) if ctx.key else "",
+    )
     seen: set[tuple[Path, int | None, str]] = set()
     for detector in detectors:
         report = detector.scan(ctx)
