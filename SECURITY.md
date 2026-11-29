@@ -17,7 +17,9 @@ promises:
   `/Users/<name>` or `/home/<name>`, so pasted output does not reveal your
   username.
 - **No copies.** honeyjar does not write secret values anywhere new, except
-  into the OS keychain when you ask `harden` to move them there.
+  into the OS keychain when you ask `harden` to move them there. Snapshots
+  (`scan --save`) and reports (`report --html`) hold only redacted metadata
+  and are written with owner-only permissions.
 
 A breach of any of these promises is a security bug.
 

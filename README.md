@@ -4,7 +4,7 @@ A local-first CLI that finds plaintext credentials on a developer machine in
 the places supply-chain malware looks for them, helps you lock them down, and
 plants decoys that warn you when something goes looking.
 
-> **Status:** early development. `scan` works; `harden`, `tripwire` and `report` are stubs.
+> **Status:** early development. `scan` and `report` work; `harden` and `tripwire` are stubs.
 
 ## What it will do
 
@@ -211,11 +211,55 @@ A group- or world-readable file raises a finding one level. Placeholders
 - Exit status is `1` when any critical finding exists, so `honeyjar scan`
   can gate CI. Usage errors exit `2`.
 
+## Report
+
+`honeyjar report` scores credential hygiene from 0 to 100 with a letter grade.
+The formula is deterministic and documented in [docs/scoring.md](docs/scoring.md):
+findings are weighted by risk, extra findings from the same source count for
+less, and no single source can pull the score below 60.
+
+To track progress, save a snapshot before and after you clean up:
+
+```sh
+honeyjar scan --save           # before
+# ...rotate tokens, delete files, move secrets to the keychain...
+honeyjar scan --save           # after
+honeyjar report --compare      # what was fixed, what is new, what changed risk
+honeyjar report --list         # all snapshots
+honeyjar report --compare OLD NEW   # two specific snapshots (IDs or unique prefixes)
+```
+
+Snapshots live in `~/.honeyjar/snapshots/` (owner-only) and hold only
+metadata: time, honeyjar version, score, and per finding its source, type,
+risk, `~`-relative path and fingerprint. No previews, no secret values.
+Findings are matched across snapshots by fingerprint.
+
+Output formats:
+
+- terminal (default): score, risk and source summary, and changes;
+- `--format markdown`: the full report, for pasting into notes or issues;
+- `--html report.html`: a single self-contained page with score, summaries,
+  findings, before/after changes and fix advice per credential type. It has no
+  JavaScript and no external resources, carries a strict Content-Security-Policy,
+  works offline, follows your light/dark preference, and is written with mode
+  0600. It lists file locations, so share it with care.
+
+The example below comes from the fixture home, via
+`scripts/demo-report.sh /tmp/honeyjar-demo`. The script copies the fixture,
+saves a snapshot, removes the npm, git and shell-history credentials, loosens
+one SSH key's permissions, adds a new `.env` secret, saves again and writes the
+report. It was rendered with headless Chrome at 1200×1400.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/report-dark.png">
+  <img alt="honeyjar HTML report for the fixture home: score 15 of 100, grade F, with 12 critical, 11 high and 3 medium findings, and a before/after section showing 8 fixed, 1 new, 1 risk changed and 24 unchanged" src="docs/images/report-light.png" width="800">
+</picture>
+
 ## Plan
 
 1. **Foundations:** CLI skeleton, fixtures, redaction, CI, docs.
 2. **Scan:** detectors for each credential location, redacted findings. *(done)*
-3. **Report:** scoring and human/JSON output.
+3. **Report:** scoring, snapshots, before/after, HTML and Markdown output. *(done)*
 4. **Harden:** keychain migration and package-manager settings, with dry-run and undo.
 5. **Tripwire:** decoy credentials with local read alerts.
 
