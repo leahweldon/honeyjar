@@ -16,10 +16,16 @@ promises:
   (`~/.npmrc`); your own home directory appears as `~` or `$HOME`, never as
   `/Users/<name>` or `/home/<name>`, so pasted output does not reveal your
   username.
-- **No copies.** honeyjar does not write secret values anywhere new, except
-  into the OS keychain when you ask `harden` to move them there. Snapshots
-  (`scan --save`) and reports (`report --html`) hold only redacted metadata
-  and are written with owner-only permissions.
+- **No plaintext copies.** honeyjar never writes a secret value anywhere new
+  in plaintext. Before `harden --apply` changes a file that may contain
+  secrets, it keeps an encrypted backup (AES-256-GCM). The backup key lives
+  only in the OS keychain and is passed to the keychain tool on stdin, never
+  as a command-line argument. Snapshots (`scan --save`) and reports
+  (`report --html`) hold only redacted metadata. Everything is written with
+  owner-only permissions.
+- **No changes without consent.** `harden` is a dry run unless you pass
+  `--apply`, then it asks before each change, and every change can be undone
+  with `honeyjar undo`. See [docs/hardening.md](docs/hardening.md).
 
 A breach of any of these promises is a security bug.
 
