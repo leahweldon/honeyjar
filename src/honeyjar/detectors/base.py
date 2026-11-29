@@ -18,18 +18,12 @@ from functools import cached_property
 from pathlib import Path
 from typing import ClassVar
 
+from honeyjar.discovery import DiscoveryLimits
 from honeyjar.heuristics import EnvReference, SecretMatch, classify_value
 from honeyjar.models import Finding, Issue, Note, Risk
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
 _GLOB_CHARS = frozenset("*?[")
-
-
-@dataclass(frozen=True, slots=True)
-class DiscoveryLimits:
-    max_depth: int = 5
-    max_entries: int = 50_000
-    time_limit: float = 10.0
 
 
 @dataclass(frozen=True, slots=True)

@@ -9,8 +9,6 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from honeyjar.detectors.base import DiscoveryLimits
-
 DOTENV_NAME = re.compile(r"^\.env(?:\..+)?$")
 
 SKIP_DIRS = frozenset(
@@ -21,6 +19,13 @@ SKIP_DIRS = frozenset(
         "snap", "go", "pkg",
     }
 )  # fmt: skip
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveryLimits:
+    max_depth: int = 5
+    max_entries: int = 50_000
+    time_limit: float = 10.0
 
 
 @dataclass(slots=True)

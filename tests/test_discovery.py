@@ -6,8 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from honeyjar.detectors.base import DiscoveryLimits
-from honeyjar.discovery import find_dotenv_files
+from honeyjar.discovery import DiscoveryLimits, find_dotenv_files
 
 
 def _touch(root: Path, *rels: str) -> None:
