@@ -24,3 +24,6 @@ htmlcov/
 /.env
 /.env.*
 !/.env.example
+
+# Snapshots written by `honeyjar scan --save` against a fixture copy
+.honeyjar/
