@@ -42,6 +42,11 @@ def render_plan(plan: Plan, view: PathView, console: Console) -> None:
             )
         console.print(Text("Plan", style="bold"))
         console.print(table)
+        noted = [a for a in plan.actions if a.note]
+        if noted:
+            console.print(Text("\nTrade-offs and how to opt back in", style="bold"))
+            for action in noted:
+                console.print(Text.assemble("  ", (f"#{action.id}", "bold"), f" {action.note}"))
     else:
         console.print("Nothing to change: permissions, settings and history are already in order.")
     if plan.advice:

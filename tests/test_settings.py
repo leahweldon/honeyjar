@@ -191,3 +191,6 @@ def test_tool_table() -> None:
     for tool in TOOLS:
         assert tool.paths
         assert tool.reason
+        assert tool.trade_off
+        assert tool.opt_in
+        assert tool.note == f"{tool.tool}. Trade-off: {tool.trade_off}. Opt back in: {tool.opt_in}."

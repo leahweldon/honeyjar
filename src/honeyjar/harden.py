@@ -54,6 +54,8 @@ class Action:
     edit: ContentEdit | None = None
     #: Keyed hash of the content the plan was made from (content edits only).
     planned_hash: str | None = None
+    #: Trade-offs and how to opt back in, shown with the action.
+    note: str | None = None
 
     @property
     def needs_backup(self) -> bool:
@@ -212,7 +214,7 @@ def build_plan(result: ScanResult, ctx: ScanContext, hasher: Callable[[bytes], s
             if changes:
                 add(Kind.SETTINGS, path, "set " + ", ".join(changes),
                     f"{tool.tool}: {tool.reason}", edit=_settings_edit(tool.edit),
-                    planned_hash=hasher(data))  # fmt: skip
+                    planned_hash=hasher(data), note=tool.note)  # fmt: skip
             break
 
     # Shell history: lines that contain detected secrets.

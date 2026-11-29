@@ -31,6 +31,14 @@ class ToolSettings:
     paths: tuple[str, ...]
     edit: Edit
     reason: str
+    #: What the change costs, shown next to the action in the plan.
+    trade_off: str = ""
+    #: How to opt a project or package back in, shown next to the action.
+    opt_in: str = ""
+
+    @property
+    def note(self) -> str:
+        return f"{self.tool}. Trade-off: {self.trade_off}. Opt back in: {self.opt_in}."
 
 
 # --- INI (line based) --------------------------------------------------------
@@ -234,30 +242,58 @@ TOOLS: Sequence[ToolSettings] = (
     ToolSettings(
         "npm", (".npmrc",), edit_npmrc,
         "block install scripts and versions newer than 7 days (min-release-age needs npm 11.10+)",
+        trade_off="packages with a build step (native modules, node-gyp) will not build, and new "
+        "releases, including urgent fixes, arrive 7 days late",
+        opt_in="one install: `npm install --ignore-scripts=false`; one package: "
+        "`npm rebuild <pkg> --ignore-scripts=false`; one project: `ignore-scripts=false` in its "
+        ".npmrc; skip the cooldown for some packages: `min-release-age-exclude[]=<pkg or glob>`",
     ),
     ToolSettings(
         "pnpm",
         ("Library/Preferences/pnpm/config.yaml", ".config/pnpm/config.yaml"),
         edit_pnpm_config,
         "hold back versions newer than 7 days and keep dependency builds opt-in",
+        trade_off="dependencies with build scripts fail the install until approved, and new "
+        "releases arrive 7 days late",
+        opt_in="`pnpm approve-builds <pkg>`, or `allowBuilds: {<pkg>: true}` in "
+        "pnpm-workspace.yaml (pnpm 11; pnpm 10 used `onlyBuiltDependencies`); skip the cooldown: "
+        "`minimumReleaseAgeExclude: [<pkg>]`",
     ),
     ToolSettings(
         "yarn", (".yarnrc.yml",), edit_yarnrc,
         "keep dependency scripts off and hold back versions newer than 1 week "
         "(npmMinimalAgeGate needs Yarn 4.10+; older Yarn rejects unknown settings)",
+        trade_off="dependencies with postinstall scripts are not built, and new releases arrive "
+        "a week late",
+        opt_in='`"dependenciesMeta": {"<pkg>": {"built": true}}` in the root package.json; '
+        "exempt from the age gate: `npmPreapprovedPackages: [<pkg or glob>]` in the project's "
+        ".yarnrc.yml",
     ),
     ToolSettings(
         "bun", (".bunfig.toml",), edit_bunfig,
         "hold back versions newer than 7 days (dependency scripts are already opt-in)",
+        trade_off="new releases, including urgent fixes, arrive 7 days late",
+        opt_in='builds: `bun pm trust <pkg>` or `"trustedDependencies": [...]` in package.json '
+        "(it replaces Bun's built-in list); cooldown: `minimumReleaseAgeExcludes = [\"<pkg>\"]` "
+        "under [install], or `bun install --minimum-release-age-excludes <pkg>` for one install",
     ),
     ToolSettings(
         "pip",
         (".config/pip/pip.conf", "Library/Application Support/pip/pip.conf", ".pip/pip.conf"),
         edit_pip_conf,
         "hold back uploads newer than 7 days (relative values need pip 26.1+)",
+        trade_off="new releases, including urgent fixes, are invisible for 7 days; pip has no "
+        "per-package exemption",
+        opt_in="one command: `pip install --uploaded-prior-to <ISO date> <pkg>` (the command "
+        "line overrides pip.conf), or `pip install --isolated ...`, which ignores all user "
+        "configuration including index settings",
     ),
     ToolSettings(
         "uv", (".config/uv/uv.toml",), edit_uv_toml,
         "hold back uploads newer than 1 week (relative values need uv 0.9.17+)",
+        trade_off="new releases, including urgent fixes, are invisible for a week",
+        opt_in="exempt packages: `exclude-newer-package = { <pkg> = false }` in uv.toml or "
+        "[tool.uv]; one command: `--exclude-newer-package <pkg>=false`; a project's own "
+        "settings override the user uv.toml",
     ),
 )  # fmt: skip

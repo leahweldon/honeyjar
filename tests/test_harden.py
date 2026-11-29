@@ -194,6 +194,31 @@ def test_dry_run_changes_nothing(home: Path) -> None:
     assert "FAKE-" not in result.output
 
 
+def test_settings_actions_explain_trade_offs_and_opt_ins(home: Path) -> None:
+    _, _, plan = _plan(home)
+    for action in plan.actions:
+        if action.kind is Kind.SETTINGS:
+            assert action.note is not None
+            assert action.note.startswith(action.reason.split(":")[0] + ". Trade-off: ")
+            assert "Opt back in: " in action.note
+        else:
+            assert action.note is None
+    text = _plain(_cli("harden", "--home", str(home)))
+    assert "Trade-offs and how to opt back in" in text
+    notes = text.split("Trade-offs and how to opt back in", 1)[1].split("Advice (not automated)")[0]
+    for action_id, tool, expected in [
+        (4, "npm", "npm rebuild <pkg> --ignore-scripts=false"),
+        (5, "pnpm", "pnpm approve-builds <pkg>"),
+        (6, "yarn", "dependenciesMeta"),
+        (7, "bun", "bun pm trust <pkg>"),
+        (8, "pip", "--uploaded-prior-to <ISO date>"),
+        (9, "uv", "--exclude-newer-package <pkg>=false"),
+    ]:
+        line = next(ln for ln in notes.splitlines() if ln.strip().startswith(f"#{action_id} "))
+        assert line.strip().startswith(f"#{action_id} {tool}. Trade-off:")
+        assert expected in notes.split(f"#{action_id} ", 1)[1]
+
+
 def test_dry_run_with_only_still_changes_nothing(home: Path) -> None:
     before = tree_state(home)
     assert _cli("harden", "--home", str(home), "--only", "1-3").exit_code == 0
