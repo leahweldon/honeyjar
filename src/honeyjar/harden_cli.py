@@ -13,7 +13,15 @@ from rich.text import Text
 from honeyjar import keychain, snapshots
 from honeyjar.backup import RETENTION_DAYS, BackupError, Backups, Run, delete_run, list_runs
 from honeyjar.detectors.base import ScanContext
-from honeyjar.harden import Action, Plan, apply_actions, build_plan, select, undo_run
+from honeyjar.harden import (
+    Action,
+    Plan,
+    apply_actions,
+    build_plan,
+    select,
+    undo_message,
+    undo_run,
+)
 from honeyjar.models import PathView, ScanResult
 from honeyjar.scanner import run_scan
 
@@ -131,8 +139,8 @@ def run_harden(
     after_result = run_scan(ctx)
     after, _ = snapshots.save(after_result)
 
-    for action in outcome.applied:
-        console.print(Text(f"  applied #{action.id}: {view.show(action.path)} {action.change}"))
+    for action, done in outcome.applied:
+        console.print(Text(f"  applied #{action.id}: {view.show(action.path)} {done}"))
     for action, reason in outcome.skipped:
         console.print(
             Text(f"  skipped #{action.id}: {view.show(action.path)} ({reason})", style="yellow")
@@ -227,7 +235,7 @@ def run_undo(ctx: ScanContext, ref: str | None, *, force: bool, console: Console
     backups = Backups(ctx.home, ctx.key or b"", store)
     outcome = undo_run(run, ctx.home, backups, force=force)
     for entry in outcome.restored:
-        console.print(Text(f"  restored ~/{entry.path} ({entry.change})"))
+        console.print(Text(f"  {undo_message(entry)}"))
     for entry, reason in outcome.refused:
         console.print(Text(f"  not restored ~/{entry.path}: {reason}", style="yellow"))
     if outcome.refused:

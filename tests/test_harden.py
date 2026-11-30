@@ -92,7 +92,7 @@ def test_plan_from_fixture(home: Path) -> None:
         (11, "history", ".zsh_history"),
     ]
     actions = {a.id: a for a in plan.actions}
-    assert actions[1].change == "chmod 700 (now 755)"
+    assert actions[1].change == "chmod 700 (currently 755)"
     assert actions[3].reason == "credential file is readable or writable by its group"
     assert actions[4].change == "set ignore-scripts=true, min-release-age=7"
     assert actions[10].change == "remove 2 lines (2, 3)"
@@ -509,3 +509,35 @@ def test_plan_never_truncates_paths(fake_home: Path) -> None:
         files = column_cells(text, "File", "Change", "#")
         assert f"~/{long_rel}" in files, files
         assert not any("…" in cell for cell in files)
+
+
+def test_apply_and_undo_wording(home: Path) -> None:
+    applied = _plain(_cli("harden", "--home", str(home), "--apply", answers="a\n"))
+    for line in (
+        "applied #1: ~/.aws chmod 700 (was 755)",
+        "applied #2: ~/.netrc chmod 600 (was 644)",
+        "applied #3: ~/projects/webapp/.env chmod 600 (was 640)",
+        "applied #4: ~/.npmrc set ignore-scripts=true, min-release-age=7",
+        "applied #11: ~/.zsh_history removed 2 lines (2, 3)",
+    ):
+        assert line in applied, line
+    assert "(now" not in applied
+    undone = _plain(_cli("undo", "--home", str(home)))
+    for line in (
+        "restored ~/.aws to 755",
+        "restored ~/.netrc to 644",
+        "restored ~/projects/webapp/.env to 640",
+        "restored ~/.npmrc from its backup",
+        "restored ~/.zsh_history from its backup",
+    ):
+        assert line in undone, line
+    assert "chmod" not in undone
+    assert "(now" not in undone
+
+
+def test_was_reports_the_mode_found_at_apply_time(home: Path) -> None:
+    ctx, backups, plan = _plan(home)
+    assert plan.actions[0].change == "chmod 700 (currently 755)"
+    (home / ".aws").chmod(0o750)
+    outcome = apply_actions([plan.actions[0]], ctx, backups)
+    assert outcome.applied == [(plan.actions[0], "chmod 700 (was 750)")]
