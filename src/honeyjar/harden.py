@@ -94,6 +94,14 @@ class Plan:
     actions: list[Action]
     advice: list[AdviceItem]
     result: ScanResult
+    #: Settings and permissions that already meet honeyjar's targets.
+    in_place: list[InPlace] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class InPlace:
+    key: str
+    text: str
 
 
 # --- planning ----------------------------------------------------------------
@@ -262,14 +270,22 @@ def build_plan(
         extra.setdefault("key", f"{_PREFIX[kind]}:{view.show(path)}")
         actions.append(Action(len(actions) + 1, kind, path, change, reason, **extra))  # type: ignore[arg-type]
 
+    in_place: list[InPlace] = []
+
     # Permissions: credential folders, then files with findings.
     for rel in CREDENTIAL_DIRS:
         folder = home / rel
-        if folder.is_dir() and not folder.is_symlink() and (mode := _mode(folder)) & 0o077:
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        if (mode := _mode(folder)) & 0o077:
             add(Kind.PERMISSIONS, folder, f"chmod 700 (currently {mode:03o})",
                 f"credential folder is {_exposure(mode)}", target_mode=DIR_MODE)  # fmt: skip
+        else:
+            shown = view.show(folder)
+            in_place.append(InPlace(f"perm:{shown}", f"already {mode:03o}"))
     outside: set[str] = set()
     linked: set[str] = set()
+    private_files = 0
     for path in sorted({f.path for f in result.findings}):
         if not path.is_relative_to(home):
             outside.add(view.show(path))
@@ -277,9 +293,18 @@ def build_plan(
         if path.is_symlink():
             linked.add(view.show(path))
             continue
-        if path.is_file() and (mode := _mode(path)) & 0o077:
+        if not path.is_file():
+            continue
+        if (mode := _mode(path)) & 0o077:
             add(Kind.PERMISSIONS, path, f"chmod 600 (currently {mode:03o})",
                 f"credential file is {_exposure(mode)}", target_mode=FILE_MODE)  # fmt: skip
+        else:
+            private_files += 1
+    if private_files:
+        noun = "file is" if private_files == 1 else "files are"
+        in_place.append(InPlace(
+            "perm", f"{private_files} credential {noun} already readable only by you",
+        ))  # fmt: skip
     if outside:
         advice.append(AdviceItem(
             "Files outside the scanned home",
@@ -314,7 +339,9 @@ def build_plan(
                 break
             data = path.read_bytes()
             try:
-                _, changes = tool.edit(data.decode("utf-8"), skip)
+                text = data.decode("utf-8")
+                _, changes = tool.edit(text, skip)
+                in_place += _satisfied(tool, text, skip, view.show(path))
             except Exception as exc:  # parser errors vary; content is never shown
                 advice.append(AdviceItem(
                     f"{tool.tool} settings",
@@ -356,7 +383,24 @@ def build_plan(
                 done=f"removed {shown_lines}")  # fmt: skip
 
     advice += _advice(result, ctx, bool(history_files))
-    return Plan(actions, advice, result)
+    return Plan(actions, advice, result, in_place)
+
+
+def _satisfied(tool: ToolSettings, text: str, skip: frozenset[str], shown: str) -> list[InPlace]:
+    """Settings already in place in an existing config, one line each.
+
+    Each setting is checked on its own: if editing only that setting changes
+    nothing, it is already in place. Settings skipped for the installed
+    version are not reported here; they appear as upgrade advice.
+    """
+    found = []
+    for key, phrase in tool.satisfied.items():
+        if key in skip:
+            continue
+        others = frozenset(tool.satisfied) - {key}
+        if not tool.edit(text, others | skip)[1]:
+            found.append(InPlace(f"{tool.tool}-config", f"{phrase} in {shown}"))
+    return found
 
 
 def _advice(result: ScanResult, ctx: ScanContext, has_history: bool) -> list[AdviceItem]:
