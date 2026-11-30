@@ -130,3 +130,11 @@ def planted_secrets() -> list[PlantedSecret]:
 @pytest.fixture
 def planted_identifiers() -> list[PlantedIdentifier]:
     return load_identifiers()
+
+
+@pytest.fixture(autouse=True)
+def notifications(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Record desktop notifications instead of showing them."""
+    sent: list[list[str]] = []
+    monkeypatch.setattr("honeyjar.tripwire.alerts.run_notifier", sent.append)
+    return sent

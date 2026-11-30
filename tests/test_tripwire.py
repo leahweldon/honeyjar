@@ -5,8 +5,10 @@ from __future__ import annotations
 import builtins
 import hashlib
 import io
+import json
 import os
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -18,7 +20,8 @@ from honeyjar.backup import Backups, list_runs
 from honeyjar.cli import app
 from honeyjar.detectors.base import ScanContext
 from honeyjar.scanner import run_scan
-from honeyjar.tripwire import core, tokens
+from honeyjar.tripwire import alerts, core, tokens
+from honeyjar.tripwire.alerts import AccessEvent, AlertLog, ProcessInfo
 from honeyjar.tripwire.decoys import (
     KINDS,
     plan_decoys,
@@ -340,3 +343,56 @@ def test_migrate_npm_leaves_the_decoy_token(home: Path) -> None:
     assert decoy_line in npmrc
     assert [i.name for i in Vault(home, keychain.default_store(keychain.VAULT_SERVICE)).items()] \
         == ["npm"]  # fmt: skip
+
+
+# --- alerts ---
+
+
+def _event(decoy_id: str, kind: str = "open", process: ProcessInfo | None = None) -> AccessEvent:
+    return AccessEvent(decoy_id, kind, datetime(2026, 11, 30, 12, 0, tzinfo=UTC), "fake", process)
+
+
+def test_record_logs_and_notifies(home: Path, notifications: list[list[str]]) -> None:
+    worm = ProcessInfo(4242, "node", "/usr/local/bin/node")
+    alert = alerts.record(home, _event("token-file:x", process=worm))
+    assert AlertLog(home).read() == [alert]
+    assert alert.process == {"name": "node", "pid": 4242, "exe": "/usr/local/bin/node"}
+    assert (home / alerts.ALERT_LOG).stat().st_mode & 0o777 == 0o600
+    assert "token-file:x was read by node (pid 4242)" in " ".join(notifications[0])
+
+
+def test_alert_log_is_append_only(home: Path) -> None:
+    alerts.record(home, _event("a"), notifier=None)
+    first = (home / alerts.ALERT_LOG).read_bytes()
+    alerts.record(home, _event("a", "missing"), notifier=None)
+    second = (home / alerts.ALERT_LOG).read_bytes()
+    assert second.startswith(first)
+    assert [json.loads(line)["event"] for line in second.splitlines()] == ["open", "missing"]
+
+
+def test_benign_readers_are_logged_but_not_alerted(
+    home: Path, notifications: list[list[str]]
+) -> None:
+    alert = alerts.record(home, _event("a", process=ProcessInfo(99, "mdworker_shared")))
+    assert alert.ignored == "benign reader mdworker_shared"
+    assert notifications == []
+    loud = alerts.record(home, _event("a", process=ProcessInfo(99, "mdworker_shared")),
+                         include_benign=True)  # fmt: skip
+    assert loud.ignored is None
+
+
+def test_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[list[str]] = []
+    monkeypatch.setattr(alerts, "run_notifier", sent.append)
+    alerts.notify("title", 'quote " and $(x)', platform="darwin")
+    assert sent[0][0] == "/usr/bin/osascript"
+    assert sent[0][-2:] == ["title", 'quote " and $(x)']  # arguments, not script text
+    monkeypatch.setattr(
+        "honeyjar.tripwire.alerts.shutil.which", lambda _name: "/usr/bin/notify-send"
+    )
+    alerts.notify("title", "message", platform="linux")
+    assert sent[1] == ["/usr/bin/notify-send", "--urgency=critical", "--app-name=honeyjar",
+                       "title", "message"]  # fmt: skip
+    monkeypatch.setattr("honeyjar.tripwire.alerts.shutil.which", lambda _name: None)
+    alerts.notify("title", "message", platform="linux")
+    assert len(sent) == 2
