@@ -142,7 +142,9 @@ def test_apply_creates_and_undo_deletes(
     home: Path, monkeypatch: pytest.MonkeyPatch, bin_dir: Path
 ) -> None:
     _installed(monkeypatch, bin_dir, "npm", "uv", "pnpm", "yarn", "bun", "pip")
-    monkeypatch.setattr(keychain, "default_store", lambda: None)  # no backup needed
+    monkeypatch.setattr(
+        keychain, "default_store", lambda _service=keychain.SERVICE: None
+    )  # no backup needed
     before = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
     applied = _plain(_cli("harden", "--home", str(home), "--apply", answers="a\n"))
     assert "No OS keychain" not in applied

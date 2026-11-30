@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from honeyjar import keychain
+from honeyjar import keychain, migrations
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 FAKE_HOME_SRC = FIXTURES_DIR / "fake_home"
@@ -93,7 +93,12 @@ def memory_keychain(
             raise RuntimeError(f"keychain command blocked in tests: {argv[0]}")
 
         monkeypatch.setattr(keychain, "_run", refuse)
+    monkeypatch.setattr(migrations, "run_helper", refuse_helper)
     return store
+
+
+def refuse_helper(argv: list[str], _stdin: str | None) -> None:
+    raise AssertionError(f"git credential helper called in a test: {argv[1:]}")
 
 
 @pytest.fixture(autouse=True)
