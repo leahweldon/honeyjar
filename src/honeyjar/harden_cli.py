@@ -13,6 +13,7 @@ from rich.text import Text
 from honeyjar import keychain, snapshots
 from honeyjar.backup import RETENTION_DAYS, BackupError, Backups, Run, delete_run, list_runs
 from honeyjar.detectors.base import ScanContext
+from honeyjar.diff import compare
 from honeyjar.harden import (
     Action,
     Plan,
@@ -34,7 +35,12 @@ NO_KEYCHAIN = (
 )
 
 
-def render_plan(plan: Plan, view: PathView, console: Console) -> None:
+def render_plan(
+    plan: Plan, view: PathView, console: Console, selected: Sequence[Action] | None = None
+) -> None:
+    """Print the plan. With ``selected``, unselected actions are marked as skipped."""
+    chosen = {a.id for a in (plan.actions if selected is None else selected)}
+    show_status = len(chosen) < len(plan.actions)
     if plan.actions:
         table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
         table.add_column("#", justify="right", no_wrap=True)
@@ -43,15 +49,20 @@ def render_plan(plan: Plan, view: PathView, console: Console) -> None:
         for column in ("File", "Change", "Why"):
             table.add_column(column, overflow="fold")
         table.add_column("Reversible", overflow="fold")
+        if show_status:
+            table.add_column("Status", overflow="fold")
         for action in plan.actions:
-            table.add_row(
+            row = [
                 str(action.id),
                 action.kind.value,
                 Text(view.show(action.path)),
                 Text(action.change),
                 Text(action.reason),
                 _reversible(action),
-            )
+            ]
+            if show_status:
+                row.append(_status(action, action.id in chosen))
+            table.add_row(*row)
         console.print(Text("Plan", style="bold"))
         console.print(table)
         noted = [a for a in plan.actions if a.note]
@@ -65,6 +76,14 @@ def render_plan(plan: Plan, view: PathView, console: Console) -> None:
         console.print(Text("\nAdvice (not automated)", style="bold"))
         for item in plan.advice:
             console.print(Text.assemble("  ", (item.title, "bold"), f": {item.text}"))
+
+
+def _status(action: Action, chosen: bool) -> Text:
+    if chosen:
+        return Text("selected")
+    if action.opt_in_only:
+        return Text(f"opt-in: add with --only {action.id}", style="yellow")
+    return Text("skipped (not selected)", style="dim")
 
 
 def _reversible(action: Action) -> str:
@@ -111,13 +130,13 @@ def run_harden(
     store = keychain.default_store()
     backups = Backups(ctx.home, ctx.key or b"", store)
     plan = build_plan(result, ctx, backups.hash)
-    console.print(Text(f"Hardening plan for {result.home_label}", style="dim"))
-    render_plan(plan, view, console)
     try:
         selected = select(plan.actions, only)
     except ValueError as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         return 2
+    console.print(Text(f"Hardening plan for {result.home_label}", style="dim"))
+    render_plan(plan, view, console, selected)
     if not apply:
         console.print(
             "\nDry run: nothing was changed. Apply with `honeyjar harden --apply` "
@@ -156,14 +175,27 @@ def run_harden(
             f"\nApplied {len(outcome.applied)} of {len(chosen)} actions in run "
             f"[bold]{outcome.run.id}[/bold]. Undo with `honeyjar undo {outcome.run.id}`."
         )
+    console.print(score_summary(before, after))
+    _hint_old_runs(ctx, console)
+    return 0 if not outcome.skipped else 1
+
+
+def score_summary(before: snapshots.Snapshot, after: snapshots.Snapshot) -> str:
+    """The score change, or why there is none when no finding changed."""
+    diff = compare(before, after)
+    if not (diff.fixed or diff.new or diff.risk_changed):
+        return (
+            f"Findings unchanged, so the score stays at {after.score}: package-manager "
+            "settings reduce future risk but do not remove existing credentials "
+            "(see docs/scoring.md). "
+            f"Snapshots {before.id} (before) and {after.id} (after)."
+        )
     change = after.score - before.score
     delta = f"+{change}" if change > 0 else str(change) if change < 0 else "±0"
-    console.print(
+    return (
         f"Score {before.score} → {after.score} ({delta}). "
         f"Snapshots {before.id} (before) and {after.id} (after)."
     )
-    _hint_old_runs(ctx, console)
-    return 0 if not outcome.skipped else 1
 
 
 def _hint_old_runs(ctx: ScanContext, console: Console) -> None:

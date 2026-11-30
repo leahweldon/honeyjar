@@ -60,6 +60,20 @@ score. No findings gives 100.
 - Fixing a source with several findings helps most when you clear all of them,
   because the first (heaviest) finding counts in full.
 
+## What the score does not measure
+
+The score counts credentials that are exposed now. Package-manager safety
+settings (install scripts off, release cooldowns) make the next attack less
+likely without removing any credential, so they do not change the score.
+
+Permission fixes do change it, because a group- or world-readable file raises
+a finding's risk. So does removing shell history lines, which removes the
+history findings. After `honeyjar harden --apply`, if no finding was fixed,
+added or changed risk, honeyjar says so instead of printing an unchanged
+score. There is deliberately no bonus for settings: the score would then
+depend on configuration as well as exposure, and snapshots taken before and
+after a settings change would no longer be comparable.
+
 ## Worked examples
 
 These are checked by `tests/test_score.py`.

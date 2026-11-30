@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from honeyjar.detectors.base import Detector, DetectorReport, ScanContext
@@ -69,3 +70,42 @@ def column_cells(output: str, column: str, next_column: str | None, row_key: str
         if cells:
             cells[-1] += line[start:end].strip()
     return cells
+
+
+#: ``--version`` output in each tool's format.
+VERSION_OUTPUT = {
+    "npm": "{v}",
+    "pnpm": "{v}",
+    "bun": "{v}",
+    "pip": "pip {v} from /fake/site-packages/pip (python 3.12)",
+    "pip3": "pip {v} from /fake/site-packages/pip (python 3.12)",
+    "uv": "uv {v} (0123abcd 2026-11-01)",
+}
+
+
+def fake_tools(bin_dir: Path, versions: dict[str, str]) -> Callable[[str], str | None]:
+    """Write fake executables and return a ``find_tool`` replacement for them.
+
+    Each prints its version like the real tool. A version of ``""`` prints
+    nothing useful; ``"slow"`` sleeps past the timeout. ``yarn`` records that
+    it was run in ``bin_dir/yarn-was-run`` (honeyjar must never run it).
+    """
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for name, version in versions.items():
+        if name == "yarn":
+            body = f'touch "{bin_dir / "yarn-was-run"}"\necho 4.12.0'
+        elif version == "slow":
+            body = "sleep 5\necho 1.0.0"
+        elif version == "":
+            body = "echo 'not a version'"
+        else:
+            body = f"echo '{VERSION_OUTPUT[name].format(v=version)}'"
+        script = bin_dir / name
+        script.write_text(f"#!/bin/sh\n{body}\n")
+        script.chmod(0o755)
+
+    def find(command: str) -> str | None:
+        path = bin_dir / command
+        return str(path) if path.exists() else None
+
+    return find
