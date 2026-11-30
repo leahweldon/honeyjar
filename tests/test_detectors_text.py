@@ -7,6 +7,7 @@ from honeyjar.detectors.ai_tools import AiToolsDetector
 from honeyjar.detectors.base import ScanContext
 from honeyjar.detectors.dotenv import DotenvDetector
 from honeyjar.detectors.history import HistoryDetector
+from honeyjar.detectors.shellrc import ShellRcDetector
 from honeyjar.discovery import DiscoveryLimits
 from tests.helpers import fp, run, summary, write_files
 
@@ -129,3 +130,28 @@ def test_ai_tool_configs(tmp_path: Path) -> None:
     ]
     assert "${API_KEY}" in report.notes[0].message
     assert fp(tmp_path, "FAKE-user-id") not in {f.fingerprint for f in report.findings}
+
+
+def test_shell_startup_files(tmp_path: Path) -> None:
+    report = run(
+        ShellRcDetector(),
+        tmp_path,
+        {
+            ".zshrc": (
+                'export PATH="$HOME/bin:$PATH"\n'
+                "export OPENAI_API_KEY=FAKE-rc-0001\n"
+                "GITHUB_TOKEN='FAKE-rc-0002'\n"
+                'export ANTHROPIC_API_KEY="$(security find-generic-password -w)"\n'
+                "export NPM_TOKEN=${NPM_TOKEN}\n"
+                "export STRIPE_SECRET_KEY=`cat ~/.stripe`\n"
+                "alias ll='ls -la'\n"
+            ),
+            ".bashrc": "export SLACK_BOT_TOKEN=FAKE-rc-0003  # work\n",
+        },
+    )
+    assert summary(report) == [
+        ("openai api key", "high", 2),
+        ("github token", "critical", 3),
+        ("slack token", "high", 1),
+    ]
+    assert fp(tmp_path, "FAKE-rc-0003") == report.findings[2].fingerprint

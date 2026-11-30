@@ -17,6 +17,7 @@ from honeyjar.detectors.history import HistoryDetector
 from honeyjar.detectors.kube import KubeDetector
 from honeyjar.detectors.npm import NpmDetector
 from honeyjar.detectors.pypi import PypiDetector
+from honeyjar.detectors.shellrc import ShellRcDetector
 from honeyjar.detectors.ssh import SshDetector
 
 # Report order: package registries, code hosting, cloud, infrastructure, keys, loose files.
@@ -34,6 +35,7 @@ DETECTORS: tuple[type[Detector], ...] = (
     KubeDetector,
     SshDetector,
     DotenvDetector,
+    ShellRcDetector,
     HistoryDetector,
     AiToolsDetector,
 )
