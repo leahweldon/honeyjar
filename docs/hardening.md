@@ -41,6 +41,7 @@ scripts and notes.
 | Permission fix | `perm:<path>`, e.g. `perm:~/.ssh` |
 | Package-manager settings | `<tool>-config`: `npm-config`, `pnpm-config`, `yarn-config`, `bun-config`, `pip-config`, `uv-config` |
 | Shell history | `history:<path>`, e.g. `history:~/.zsh_history` |
+| Move secrets into the vault | `migrate:npm`, `migrate:pypi`, `migrate:git-credentials`, `migrate:ai-config:<path>` (shell startup files; AI tool JSON configs are opt-in) |
 
 The plan shows each ID. Each confirmation prompt names it with its number,
 e.g. `Apply npm-config (~/.npmrc) (#4): …`, and so do the results.
@@ -261,6 +262,72 @@ kept.
   sensitive command with a space. Better, pass secrets through files or
   environment variables instead of the command line.
 
+### 4. Moving secrets into the vault
+
+These actions take literal tokens out of files and put them in the
+[vault](../README.md#vault) (the OS keychain, service `honeyjar`). Run the
+commands that need a token with [`honeyjar exec`](../README.md#exec), which
+sets it in that command's environment only.
+
+Every migration follows the same order:
+
+1. Re-read the file and work out what to move.
+2. Store each secret, then read it back and compare. On macOS each read-back
+   opens a keychain confirmation dialog, because vault items trust no
+   application (see [SECURITY.md](../SECURITY.md#keychain-items-and-access-control)).
+3. If storing or the read-back fails, remove the items stored so far and
+   skip the action. The file is not touched.
+4. Back up the original file (encrypted, like every other backup), then
+   rewrite it atomically.
+
+A vault item that already exists with the same value is reused (and not
+removed by undo). One with a different value stops the action: remove or
+rename it first.
+
+| ID | What changes | Use it with |
+| --- | --- | --- |
+| `migrate:npm` | Each literal `//<registry>/:_authToken=` in `~/.npmrc` becomes `${NPM_TOKEN?}` (`${NPM_TOKEN_<HOST>?}` for other registries). Vault item `npm` (or `npm-<host>`). | `honeyjar exec --secret npm=NPM_TOKEN -- npm publish` |
+| `migrate:pypi` | `password` lines leave `~/.pypirc`; usernames and repository URLs stay. Vault item `pypi` (or `pypi-<section>`). | `honeyjar exec --secret pypi=TWINE_PASSWORD -- twine upload dist/*`, or `--secret pypi=UV_PUBLISH_TOKEN -- uv publish` |
+| `migrate:git-credentials` | Each URL in `~/.git-credentials` is stored with git's own keychain helper (`git-credential-osxkeychain` on macOS, `git-credential-libsecret` on Linux) and read back; `[credential] helper` in `~/.gitconfig` is set to that helper (replacing `store`); then `~/.git-credentials` is deleted. Planned only if the helper is installed, in git's exec path or next to `git`. | plain `git`; nothing else changes |
+| `migrate:ai-config:<shell file>` | `export KEY=value` lines in `~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.bashrc`, `~/.bash_profile` and `~/.profile` become a comment naming the vault item and the `honeyjar exec` command. Lines that build the value with `$` or backticks are left alone. | `honeyjar exec --secret openai-api-key -- <command>` |
+| `migrate:ai-config:<json file>` (opt-in) | `UPPER_SNAKE` keys with literal secrets in AI tool JSON configs. In `~/.claude.json` the value becomes `${KEY}`; elsewhere the entry is removed. | start the tool under `honeyjar exec` |
+
+Trade-offs:
+
+- **npm:** `${NPM_TOKEN?}` makes npm use an empty value when the variable is
+  unset, rather than send the literal text `${NPM_TOKEN}` as a token. Plain
+  installs from public registries keep working; anything that needs the
+  token (publish, private registries) needs `honeyjar exec`. pnpm reads auth
+  from `~/.npmrc` and expands `${NAME}`, but its handling of the `?` form is
+  not documented.
+- **PyPI:** twine reads `TWINE_PASSWORD` (and `TWINE_USERNAME`); uv publish
+  reads `UV_PUBLISH_TOKEN`. Tools that only read `~/.pypirc` will ask for the
+  password.
+- **git:** items stored by git's helper trust that helper, so any program
+  running as you can still get them with `git credential fill`, without a
+  prompt. They are off disk, not out of reach. A tool that reads
+  `~/.git-credentials` directly will stop finding them.
+- **Shell startup files:** programs started from a new shell no longer get the
+  key. Start the ones that need it with `honeyjar exec`.
+- **AI tool configs (opt-in):** Claude Code documents `${VAR}` expansion for
+  MCP server settings in `.mcp.json`; that it also applies in
+  `~/.claude.json` is inferred, not documented. For the other tools,
+  whether they read the key from their environment is not verified, so
+  these actions run only when you name them by ID.
+
+Undo restores the file byte for byte, recreates `~/.git-credentials`, and
+removes the vault items and git helper entries that the run created.
+
+Advice only (never automated):
+
+- **GitHub CLI:** `gh auth logout`, then `gh auth login`. gh keeps the token
+  in the system credential store unless you pass `--insecure-storage`.
+- **Docker:** `docker logout <registry>`, set `"credsStore"` in
+  `~/.docker/config.json` (`osxkeychain` on macOS; `secretservice` or `pass`
+  on Linux), then `docker login` again.
+- **Cloud CLIs:** prefer logins that issue short-lived credentials:
+  `aws configure sso` / `aws sso login`, `gcloud auth login`, `az login`.
+
 ## How changes are made
 
 - **Nothing without `--apply`.** The dry run does not write anything,
@@ -270,7 +337,9 @@ kept.
   original, and the folder is fsynced. A crash leaves the old or the new
   file, never a mix.
 - **Stale plans are refused.** Before editing, honeyjar checks that the file
-  still has the content the plan was made from.
+  still has the content the plan was made from. Migrations instead re-read
+  the file and move whatever literal secrets it holds at that moment, so
+  `npm-config` and `migrate:npm` can both change `~/.npmrc` in one run.
 - **Symlinks are never followed.** A symlinked config or credential file is
   reported as advice: make the change in the file it points to.
 - **Ownership is kept.** honeyjar refuses to edit a file owned by another
@@ -289,7 +358,10 @@ Before changing a file's content, honeyjar backs it up into
 
 - **The run key** is 256 random bits, created for each run and stored only in
   the OS keychain:
-  - macOS: the login keychain, via `/usr/bin/security`;
+  - macOS: the login keychain, via `/usr/bin/security`. The item trusts no
+    application (`-T ""`), so reading it, including by `honeyjar undo`,
+    opens a confirmation dialog. Backups can hold migrated secrets, so the
+    key gets the same protection as vault items;
   - Linux: the Secret Service (GNOME Keyring, KWallet), via `secret-tool`.
 - **No secrets in process arguments.** The key is handed to these tools on
   stdin, never as a command-line argument, so it does not show up in `ps`.
@@ -342,7 +414,17 @@ Official documentation, checked November 2026:
   (`--isolated`), [uv CLI reference](https://docs.astral.sh/uv/reference/cli/) and
   [uv resolution](https://docs.astral.sh/uv/concepts/resolution/) (`exclude-newer-package`)
 - macOS `security(1)` man page: `-i` reads commands from stdin; `create-keychain -p`
-  is documented as insecure, so honeyjar's tests send that password on stdin too.
+  is documented as insecure, so honeyjar's tests send that password on stdin too;
+  `add-generic-password -T ""` creates an item that trusts no application.
+- Migrations: [npmrc](https://docs.npmjs.com/cli/v11/configuring-npm/npmrc/)
+  (`${VAR}` and `${VAR?}` replacement), [twine](https://twine.readthedocs.io/en/stable/)
+  (`TWINE_USERNAME`, `TWINE_PASSWORD`), [uv environment variables](https://docs.astral.sh/uv/reference/environment/)
+  (`UV_PUBLISH_TOKEN`), [gitcredentials](https://git-scm.com/docs/gitcredentials) and
+  [git credential](https://git-scm.com/docs/git-credential) (helper lookup; `get`,
+  `store`, `erase` with attributes on stdin), [gh auth login](https://cli.github.com/manual/gh_auth_login)
+  (`--insecure-storage`), [docker login](https://docs.docker.com/reference/cli/docker/login/)
+  (`credsStore`), [Claude Code MCP](https://docs.claude.com/en/docs/claude-code/mcp)
+  (environment variable expansion in `.mcp.json`).
 
 Release notes for minimum versions: see the table under
 [Version checks](#version-checks). For the two without an official release

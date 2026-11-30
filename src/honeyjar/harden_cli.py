@@ -26,6 +26,7 @@ from honeyjar.harden import (
 )
 from honeyjar.models import PathView, ScanResult
 from honeyjar.scanner import run_scan
+from honeyjar.vault import Vault
 
 Ask = Callable[[str], str]
 
@@ -54,7 +55,8 @@ def table_width_needed(actions: Sequence[Action], view: PathView, show_status: b
         LABEL_MIN,
     ]
     if show_status:
-        widths.append(LABEL_MIN)
+        # "opt-in: add with --only <ID>" keeps the ID whole
+        widths.append(max([LABEL_MIN, *(cell_len(a.key) for a in actions if a.opt_in_only)]))
     return sum(widths) + _GAP * (len(widths) - 1)
 
 
@@ -236,7 +238,8 @@ def run_harden(
         return 0
 
     before, _ = snapshots.save(result)
-    outcome = apply_actions(chosen, ctx, backups)
+    vault = Vault(ctx.home, keychain.default_store(keychain.VAULT_SERVICE))
+    outcome = apply_actions(chosen, ctx, backups, vault=vault)
     after_result = run_scan(ctx)
     after, _ = snapshots.save(after_result)
 
@@ -345,7 +348,8 @@ def run_undo(ctx: ScanContext, ref: str | None, *, force: bool, console: Console
         console.print(f"[red]Error:[/red] {NO_KEYCHAIN}")
         return 2
     backups = Backups(ctx.home, ctx.key or b"", store)
-    outcome = undo_run(run, ctx.home, backups, force=force)
+    vault = Vault(ctx.home, keychain.default_store(keychain.VAULT_SERVICE))
+    outcome = undo_run(run, ctx.home, backups, force=force, vault=vault)
     for entry in outcome.restored:
         console.print(Text(f"  {undo_message(entry)}"))
     for entry, reason in outcome.refused:

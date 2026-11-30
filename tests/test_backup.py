@@ -151,7 +151,7 @@ def test_keychain_that_loses_the_key_is_detected(tmp_path: Path) -> None:
 
     backups = _backups(tmp_path, Forgetful())
     run = backups.start_run(T0)
-    with pytest.raises(BackupError, match="no backup key"):
+    with pytest.raises(BackupError, match="no item"):
         backups.store_original(run, _entry(backups), ORIGINAL)
 
     class Garbling(MemoryStore):

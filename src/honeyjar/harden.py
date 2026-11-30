@@ -25,9 +25,26 @@ from honeyjar.advice import advice_for
 from honeyjar.backup import BackupError, Backups, Entry, Run
 from honeyjar.detectors.base import ScanContext, SourceFile
 from honeyjar.detectors.history import HistoryDetector
+from honeyjar.detectors.shellrc import STARTUP_FILES
 from honeyjar.files import UnsafePathError, atomic_create, atomic_write, write_private
+from honeyjar.migrations import (
+    MigrationSkipped,
+    Transform,
+    erase_git_credentials,
+    find_helper,
+    helper_name,
+    import_git_credentials,
+    migrate_json,
+    migrate_npmrc,
+    migrate_pypirc,
+    migrate_shellrc,
+    parse_git_credentials,
+    store_moves,
+    use_helper_in_gitconfig,
+)
 from honeyjar.models import PathView, ScanResult
 from honeyjar.settings import CREATED_HEADER, TOOLS, Edit, ToolSettings
+from honeyjar.vault import Vault, VaultError
 from honeyjar.versions import Version, find_executables, show, tool_version
 
 #: Folders that hold credentials and should be private to their owner.
@@ -50,6 +67,23 @@ class Kind(StrEnum):
     PERMISSIONS = "permissions"
     SETTINGS = "settings"
     HISTORY = "history"
+    MIGRATE = "migrate"
+
+
+@dataclass(frozen=True, slots=True)
+class FileMigration:
+    """Move secrets out of one file into the vault."""
+
+    transform: Transform
+
+
+@dataclass(frozen=True, slots=True)
+class GitMigration:
+    """Import ~/.git-credentials into a keychain helper and delete the file."""
+
+    helper: str
+    helper_label: str
+    gitconfig: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,10 +107,12 @@ class Action:
     opt_in_only: bool = False
     #: Stable, human-readable ID such as ``npm-config`` or ``perm:~/.ssh``.
     key: str = ""
+    #: How to move this file's secrets into the vault (migration actions only).
+    migration: FileMigration | GitMigration | None = None
 
     @property
     def needs_backup(self) -> bool:
-        return self.edit is not None and not self.creates
+        return self.migration is not None or (self.edit is not None and not self.creates)
 
     @property
     def undo(self) -> str:
@@ -173,7 +209,12 @@ def _line_list(indexes: list[int]) -> str:
     return shown + (", …" if len(indexes) > 6 else "")
 
 
-_PREFIX = {Kind.PERMISSIONS: "perm", Kind.HISTORY: "history", Kind.SETTINGS: "settings"}
+_PREFIX = {
+    Kind.PERMISSIONS: "perm",
+    Kind.HISTORY: "history",
+    Kind.SETTINGS: "settings",
+    Kind.MIGRATE: "migrate",
+}
 
 #: In a skip set: leave the whole tool alone.
 SKIP_TOOL = "*"
@@ -382,6 +423,7 @@ def build_plan(
                 edit=_history_edit(path, ctx), planned_hash=hasher(data),
                 done=f"removed {shown_lines}")  # fmt: skip
 
+    _plan_migrations(result, ctx, view, add, advice, platform)
     advice += _advice(result, ctx, bool(history_files))
     return Plan(actions, advice, result, in_place)
 
@@ -505,14 +547,23 @@ def _reason(exc: Exception) -> str:
 
 
 def apply_actions(
-    actions: Sequence[Action], ctx: ScanContext, backups: Backups, *, now: datetime | None = None
+    actions: Sequence[Action],
+    ctx: ScanContext,
+    backups: Backups,
+    *,
+    vault: Vault | None = None,
+    now: datetime | None = None,
 ) -> ApplyResult:
     outcome = ApplyResult(run=None)
     for action in actions:
         try:
             if outcome.run is None:
                 outcome.run = backups.start_run(now)
-            outcome.applied.append((action, _apply_one(action, ctx, backups, outcome.run)))
+            if action.migration is not None:
+                result = _apply_migration(action, ctx, backups, outcome.run, vault)
+            else:
+                result = _apply_one(action, ctx, backups, outcome.run)
+            outcome.applied.append((action, result))
         except _Skip as skip:
             outcome.skipped.append((action, str(skip)))
         except (OSError, BackupError) as exc:
@@ -603,11 +654,18 @@ def _create(action: Action, home: Path, rel: str, backups: Backups, run: Run) ->
 def undo_message(entry: Entry) -> str:
     """What undoing ``entry`` did, e.g. "restored ~/.docker to 755"."""
     shown = f"~/{entry.path}"
+    extra = ""
+    if entry.vault_items:
+        extra = "; removed " + ", ".join(entry.vault_items) + " from the vault"
+    elif entry.helper_erase:
+        extra = f"; erased {len(entry.helper_erase)} credential(s) from the git helper"
     if entry.created:
-        return f"deleted {shown}, which honeyjar created"
+        return f"deleted {shown}, which honeyjar created{extra}"
     if entry.backup is None:
         return f"restored {shown} to {entry.original_mode:03o}"
-    return f"restored {shown} from its backup"
+    if entry.deleted:
+        return f"recreated {shown} from its backup"
+    return f"restored {shown} from its backup{extra}"
 
 
 @dataclass
@@ -617,7 +675,13 @@ class UndoResult:
 
 
 def undo_run(
-    run: Run, home: Path, backups: Backups, *, force: bool = False, now: datetime | None = None
+    run: Run,
+    home: Path,
+    backups: Backups,
+    *,
+    force: bool = False,
+    vault: Vault | None = None,
+    now: datetime | None = None,
 ) -> UndoResult:
     """Restore a run's files in reverse order.
 
@@ -630,6 +694,8 @@ def undo_run(
             continue
         try:
             problem = _undo_one(entry, run, home, backups, force=force)
+            if problem is None:
+                problem = _undo_extras(entry, vault)
         except (OSError, BackupError) as exc:
             problem = _reason(exc)
         if problem is None:
@@ -672,11 +738,13 @@ def _undo_one(entry: Entry, run: Run, home: Path, backups: Backups, *, force: bo
         return None
     original = backups.read_original(run, entry)
     if not exists:
-        if not force:
+        if not force and not entry.deleted:
             return "no longer exists; use --force to recreate it"
         write_private(path, "", exclusive=True)
         atomic_write(path, original, mode=entry.original_mode)
         return None
+    if entry.deleted and not force:
+        return "was deleted by honeyjar but exists again; use --force to overwrite it"
     current_hash = backups.hash(path.read_bytes())
     if current_hash == entry.original_hash:
         path.chmod(entry.original_mode)
@@ -684,4 +752,255 @@ def _undo_one(entry: Entry, run: Run, home: Path, backups: Backups, *, force: bo
     if current_hash != entry.applied_hash and not force:
         return "changed since honeyjar harden; use --force to overwrite"
     atomic_write(path, original, mode=entry.original_mode)
+    return None
+
+
+# --- migrations -----------------------------------------------------------------
+
+_AI_JSON = (".claude.json", ".cursor/mcp.json", ".codeium/windsurf/mcp_config.json",
+            ".codex/auth.json", ".gemini/settings.json", ".continue/config.json",
+            ".claude/settings.json", ".claude/settings.local.json")  # fmt: skip
+EXEC_NOTE = "Run the commands that need it with `honeyjar exec --secret {name}={env} -- <command>`."
+
+
+def _readable(path: Path) -> str | None:
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _plan_migrations(
+    result: ScanResult,
+    ctx: ScanContext,
+    view: PathView,
+    add: Callable[..., None],
+    advice: list[AdviceItem],
+    platform: str,
+) -> None:
+    home = ctx.home
+    with_findings = {f.path for f in result.findings}
+
+    def plan_file(path: Path, key: str, transform: Transform, reason: str, note: str,
+                  opt_in: bool = False) -> None:  # fmt: skip
+        text = _readable(path) if path in with_findings else None
+        if text is None:
+            return
+        try:
+            _, moves = transform(text)
+        except ValueError:
+            return
+        if not moves:
+            return
+        names = ", ".join(m.name for m in moves)
+        count = f"{len(moves)} secret{'s' if len(moves) > 1 else ''}"
+        exec_hint = " ".join(EXEC_NOTE.format(name=m.name, env=m.env) for m in moves[:1])
+        add(Kind.MIGRATE, path, f"move {count} to the vault ({names})", reason,
+            key=key, migration=FileMigration(transform), opt_in_only=opt_in,
+            note=f"{note} {exec_hint}", done=f"moved {names} to the vault")  # fmt: skip
+
+    plan_file(home / ".npmrc", "migrate:npm", migrate_npmrc,
+              "literal registry token in ~/.npmrc; it becomes a ${NPM_TOKEN?} reference",
+              "Trade-off: npm sees the token only when run under honeyjar exec; installing "
+              "public packages works without it. pnpm expands ${NAME} in ~/.npmrc, but its "
+              "handling of the `?` form is not documented.")  # fmt: skip
+    plan_file(home / ".pypirc", "migrate:pypi", migrate_pypirc,
+              "literal upload token in ~/.pypirc; the password line is removed",
+              "Trade-off: twine reads TWINE_PASSWORD (uv publish reads UV_PUBLISH_TOKEN), so "
+              "uploads need honeyjar exec; the username stays in ~/.pypirc.")  # fmt: skip
+    for rel in STARTUP_FILES:
+        path = home / rel
+        plan_file(path, f"migrate:ai-config:{view.show(path)}", migrate_shellrc,
+                  "API key exported to every program started from your shell",
+                  "Trade-off: the export line is replaced by a comment naming the vault item, so "
+                  "programs started from your shell no longer get the key.")  # fmt: skip
+    for rel in _AI_JSON:
+        path = home / rel
+        claude = rel == ".claude.json"
+        plan_file(path, f"migrate:ai-config:{view.show(path)}", migrate_json(reference=claude),
+                  "API key stored in an AI tool config (opt-in: tool behaviour not verified)",
+                  "Trade-off: " + ("the value becomes ${NAME}; Claude Code documents this "
+                  "expansion for .mcp.json MCP servers, and support in ~/.claude.json is "
+                  "inferred, so start Claude under honeyjar exec." if claude else "the entry "
+                  "is removed; whether the tool reads the variable from its environment is "
+                  "not verified."), opt_in=True)  # fmt: skip
+    _plan_git_migration(home, view, with_findings, add, advice, platform)
+    advice += _keychain_advice(result)
+
+
+def _plan_git_migration(
+    home: Path,
+    view: PathView,
+    with_findings: set[Path],
+    add: Callable[..., None],
+    advice: list[AdviceItem],
+    platform: str,
+) -> None:
+    creds = home / ".git-credentials"
+    text = _readable(creds) if creds in with_findings else None
+    entries = parse_git_credentials(text) if text else []
+    if not entries:
+        return
+    helper = next(filter(None, (find_helper(git, platform) for git in find_tools("git"))), None)
+    label = helper_name(platform)
+    if helper is None:
+        advice.append(AdviceItem(
+            "git credentials",
+            f"~/.git-credentials holds plaintext tokens, but git's {label} credential helper was "
+            "not found, so honeyjar cannot move them. Install it, then run harden again.",
+        ))  # fmt: skip
+        return
+    hosts = ", ".join(sorted({e.host for e in entries}))
+    add(Kind.MIGRATE, creds,
+        f"import {len(entries)} credential{'s' if len(entries) > 1 else ''} ({hosts}) "
+        f"into git-credential-{label}, set "
+        f"credential.helper = {label} in {view.show(home / '.gitconfig')}, delete this file",
+        "plaintext git credentials", key="migrate:git-credentials",
+        migration=GitMigration(helper, label, home / ".gitconfig"),
+        note=f"Trade-off: git asks the {label} helper for these from now on. The helper is "
+        "trusted to read what it stored, so a program running as you can still get them with "
+        "`git credential fill`: they are off disk, not out of reach.",
+        done=f"imported into git-credential-{label} and deleted")  # fmt: skip
+
+
+def _keychain_advice(result: ScanResult) -> list[AdviceItem]:
+    sources = {f.source for f in result.findings}
+    items = []
+    if "gh" in sources:
+        items.append(AdviceItem(
+            "GitHub CLI: keychain storage",
+            "Run `gh auth logout`, then `gh auth login`. gh stores the token in the system "
+            "credential store unless you pass --insecure-storage, which writes hosts.yml.",
+        ))  # fmt: skip
+    if "docker" in sources:
+        items.append(AdviceItem(
+            "Docker: credential store",
+            "Run `docker logout <registry>`, set \"credsStore\" in ~/.docker/config.json "
+            "(osxkeychain on macOS; secretservice or pass on Linux), then `docker login` again.",
+        ))  # fmt: skip
+    if sources & {"aws", "gcloud", "azure"}:
+        items.append(AdviceItem(
+            "Cloud CLIs: short-lived credentials",
+            "Prefer logins that issue short-lived tokens: `aws configure sso` and "
+            "`aws sso login`, `gcloud auth login` (and application-default credentials only "
+            "when needed), and `az login` with short sessions.",
+        ))  # fmt: skip
+    return items
+
+
+def _apply_migration(
+    action: Action, ctx: ScanContext, backups: Backups, run: Run, vault: Vault | None
+) -> str:
+    if vault is None or vault.store is None:
+        raise _Skip("no OS keychain for the vault")
+    if action.path.is_symlink() or not action.path.is_file():
+        raise _Skip("is missing, a symlink or not a regular file")
+    try:
+        if isinstance(action.migration, GitMigration):
+            return _apply_git(action, action.migration, ctx, backups, run)
+        assert isinstance(action.migration, FileMigration)  # noqa: S101 - set for migrations
+        return _apply_file_migration(action, action.migration, ctx, backups, run, vault)
+    except MigrationSkipped as exc:
+        raise _Skip(str(exc)) from None
+
+
+def _apply_file_migration(
+    action: Action, spec: FileMigration, ctx: ScanContext, backups: Backups, run: Run, vault: Vault
+) -> str:
+    path = action.path
+    data = path.read_bytes()
+    try:
+        new_text, moves = spec.transform(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise _Skip("could not be parsed") from None
+    if not moves:
+        raise _Skip("already done")
+    created = store_moves(vault, moves)
+    mode = _mode(path)
+    new = new_text.encode("utf-8")
+    entry = Entry(len(run.entries), path.relative_to(ctx.home).as_posix(), action.kind.value,
+                  action.change, mode, mode, backups.hash(data), backups.hash(new),
+                  vault_items=created)  # fmt: skip
+    try:
+        backups.store_original(run, entry, data)
+    except BackupError:
+        _remove_vault_items(vault, created)
+        raise
+    run.entries.append(entry)
+    run.save()
+    atomic_write(path, new)
+    entry.state = "applied"
+    run.save()
+    return action.done or action.change
+
+
+def _remove_vault_items(vault: Vault, names: list[str]) -> None:
+    for name in names:
+        with contextlib.suppress(VaultError):
+            vault.remove(name)
+
+
+def _apply_git(
+    action: Action, spec: GitMigration, ctx: ScanContext, backups: Backups, run: Run
+) -> str:
+    creds = action.path
+    data = creds.read_bytes()
+    entries = parse_git_credentials(data.decode("utf-8", errors="replace"))
+    if not entries:
+        raise _Skip("already done")
+    config = spec.gitconfig
+    if config.is_symlink():
+        raise _Skip(f"{config.name} is a symlink")
+    import_git_credentials(spec.helper, entries)
+    erase = [e.public() for e in entries]
+    home = ctx.home
+    try:
+        old_config = config.read_bytes() if config.exists() else None
+        new_config = use_helper_in_gitconfig(
+            (old_config or b"").decode("utf-8"), spec.helper_label
+        ).encode("utf-8")
+        mode = _mode(config) if old_config is not None else 0o600
+        config_entry = Entry(len(run.entries), config.relative_to(home).as_posix(),
+                             action.kind.value, "credential.helper", mode, mode,
+                             backups.hash(old_config) if old_config is not None else None,
+                             backups.hash(new_config), created=old_config is None,
+                             helper=spec.helper, helper_erase=erase)  # fmt: skip
+        if old_config is not None:
+            backups.store_original(run, config_entry, old_config)
+        creds_mode = _mode(creds)
+        creds_entry = Entry(len(run.entries) + 1, creds.relative_to(home).as_posix(),
+                            action.kind.value, "deleted", creds_mode, creds_mode,
+                            backups.hash(data), None, deleted=True)  # fmt: skip
+        backups.store_original(run, creds_entry, data)
+    except (BackupError, OSError):
+        erase_git_credentials(spec.helper, erase)
+        raise
+    run.entries += [config_entry, creds_entry]
+    run.save()
+    if old_config is None:
+        atomic_create(config, new_config, mode=0o600)
+    else:
+        atomic_write(config, new_config)
+    config_entry.state = "applied"
+    run.save()
+    creds.unlink()
+    creds_entry.state = "applied"
+    run.save()
+    return action.done or action.change
+
+
+def _undo_extras(entry: Entry, vault: Vault | None) -> str | None:
+    """Remove vault items and helper entries a migration created."""
+    if entry.vault_items:
+        if vault is None or vault.store is None:
+            return "restored the file, but no OS keychain to remove vault items from"
+        for name in entry.vault_items:
+            try:
+                vault.remove(name)
+            except VaultError as exc:
+                return f"restored the file, but could not remove {name}: {exc}"
+    if entry.helper and entry.helper_erase:
+        erase_git_credentials(entry.helper, entry.helper_erase)
     return None

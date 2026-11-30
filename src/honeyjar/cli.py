@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 from enum import StrEnum
 from pathlib import Path
@@ -13,7 +15,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from honeyjar import __version__, snapshots
+from honeyjar import __version__, keychain, snapshots
 from honeyjar.detectors.base import ScanContext
 from honeyjar.diff import SnapshotDiff, compare
 from honeyjar.discovery import DEFAULT_MAX_DEPTH, DiscoveryLimits
@@ -25,6 +27,7 @@ from honeyjar.models import PathView, Risk, ScanResult, home_label
 from honeyjar.output import render_json, render_table
 from honeyjar.report import LOCATIONS_WARNING, build_report, render_markdown, render_terminal
 from honeyjar.scanner import run_scan, source_titles
+from honeyjar.vault import Vault, VaultError, check_env, check_name, env_name
 
 app = typer.Typer(
     name="honeyjar",
@@ -245,6 +248,120 @@ def undo(
     else:
         code = run_undo(ctx, run_id, force=force, console=console)
     raise typer.Exit(code=code)
+
+
+vault_app = typer.Typer(
+    help="Secrets kept in the OS keychain, for use with `honeyjar exec`.",
+    no_args_is_help=True,
+)
+app.add_typer(vault_app, name="vault")
+
+
+def _vault(home: Path | None) -> Vault:
+    return Vault(resolve_home(home), keychain.default_store(keychain.VAULT_SERVICE))
+
+
+def _read_secret() -> str:
+    """The secret from a hidden prompt, or from stdin when it is not a terminal."""
+    if sys.stdin.isatty():
+        return str(typer.prompt("Secret", hide_input=True, confirmation_prompt=True))
+    value = sys.stdin.read()
+    return value[:-1] if value.endswith("\n") else value
+
+
+@vault_app.command("store")
+def vault_store(
+    name: Annotated[str, typer.Argument(help="Name, e.g. npm or openai-api-key.")],
+    home: HomeOption = None,
+    replace: Annotated[bool, typer.Option("--replace", help="Overwrite an existing item.")] = False,
+) -> None:
+    """Store a secret. It is read from a hidden prompt or stdin, never from arguments."""
+    vault = _vault(home)
+    try:
+        check_name(name)
+        if vault.has(name) and not replace:
+            raise VaultError(f"{name} already exists; use --replace to overwrite it")
+        vault.put(name, _read_secret(), replace=replace)
+    except VaultError as exc:
+        raise _fail(str(exc)) from None
+    console.print(
+        f"Stored {escape(name)} in the vault. Use it with "
+        f"`honeyjar exec --secret {escape(name)} -- <command>`."
+    )
+
+
+@vault_app.command("list")
+def vault_list(home: HomeOption = None) -> None:
+    """List vault items: names and creation dates, never values."""
+    try:
+        items = _vault(home).items()
+    except VaultError as exc:
+        raise _fail(str(exc)) from None
+    if not items:
+        console.print("The vault is empty. Add a secret with `honeyjar vault store <name>`.")
+        return
+    table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
+    for column in ("Name", "Created (UTC)", "Environment variable"):
+        table.add_column(column)
+    for item in items:
+        table.add_row(item.name, f"{item.created:%Y-%m-%d %H:%M}", env_name(item.name))
+    console.print(table)
+
+
+@vault_app.command("rm")
+def vault_rm(name: str, home: HomeOption = None) -> None:
+    """Delete a secret from the vault."""
+    try:
+        _vault(home).remove(name)
+    except VaultError as exc:
+        raise _fail(str(exc)) from None
+    console.print(f"Removed {escape(name)} from the vault.")
+
+
+@app.command(
+    "exec",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def exec_command(
+    ctx: typer.Context,
+    secrets: Annotated[
+        list[str],
+        typer.Option(
+            "--secret",
+            help="Vault item to pass, as NAME or NAME=ENV_VAR. Repeatable.",
+            show_default=False,
+        ),
+    ],
+    home: HomeOption = None,
+) -> None:
+    """Run a command with vault secrets in its environment only.
+
+    Usage: honeyjar exec --secret npm=NPM_TOKEN -- npm publish
+
+    The secrets are set only in the command's environment, and nothing is
+    printed or written. Programs the command starts (install scripts, for
+    example) inherit them too, so wrap specific commands, not every install.
+    """
+    command = list(ctx.args)
+    if not command:
+        raise _fail("no command given; put it after --, e.g. -- npm publish")
+    vault = _vault(home)
+    env = dict(os.environ)
+    try:
+        for spec in secrets:
+            name, _, var = spec.partition("=")
+            env[check_env(var or env_name(check_name(name)))] = vault.get(name)
+    except VaultError as exc:
+        raise _fail(str(exc)) from None
+    try:
+        completed = subprocess.run(command, env=env, check=False)  # noqa: S603 - user's command
+    except FileNotFoundError:
+        err_console.print(f"[red]Error:[/red] command not found: {escape(command[0])}")
+        raise typer.Exit(code=127) from None
+    except PermissionError:
+        err_console.print(f"[red]Error:[/red] cannot run {escape(command[0])}")
+        raise typer.Exit(code=126) from None
+    raise typer.Exit(code=completed.returncode)
 
 
 @app.command()

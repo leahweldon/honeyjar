@@ -66,6 +66,10 @@ class Entry:
     state: str = "pending"  # pending -> applied -> restored
     created: bool = False  # honeyjar created the file; undo deletes it
     created_dirs: list[str] = field(default_factory=list)  # folders created for it, outermost first
+    deleted: bool = False  # honeyjar deleted the file; undo recreates it from the backup
+    vault_items: list[str] = field(default_factory=list)  # vault items created; undo removes them
+    helper: str | None = None  # git credential helper that received helper_erase entries
+    helper_erase: list[dict[str, str]] = field(default_factory=list)  # no passwords
 
 
 @dataclass

@@ -26,6 +26,7 @@ from honeyjar.harden_cli import confirm, table_width_needed
 from honeyjar.keys import load_or_create_key
 from honeyjar.models import PathView
 from honeyjar.scanner import run_scan
+from honeyjar.vault import Vault
 from tests.conftest import PlantedIdentifier, PlantedSecret
 from tests.helpers import column_cells, fake_tools
 
@@ -92,6 +93,10 @@ def test_plan_from_fixture(home: Path) -> None:
         (9, "settings", ".config/uv/uv.toml"),
         (10, "history", ".bash_history"),
         (11, "history", ".zsh_history"),
+        (12, "migrate", ".npmrc"),
+        (13, "migrate", ".pypirc"),
+        (14, "migrate", ".claude.json"),
+        (15, "migrate", ".codex/auth.json"),
     ]
     actions = {a.id: a for a in plan.actions}
     assert actions[1].change == "chmod 700 (currently 755)"
@@ -100,8 +105,12 @@ def test_plan_from_fixture(home: Path) -> None:
     assert actions[10].change == "remove 2 lines (2, 3)"
     assert all(a.needs_backup for a in plan.actions if a.kind is not Kind.PERMISSIONS)
     titles = [item.title for item in plan.advice]
-    assert titles[:4] == ["Shell history", "pip builds", "uv cooldown per project", "uv builds"]
-    assert [a.id for a in plan.actions if a.opt_in_only] == [9]
+    assert titles[:4] == [
+        "git credentials", "GitHub CLI: keychain storage", "Docker: credential store",
+        "Cloud CLIs: short-lived credentials",
+    ]  # fmt: skip
+    assert titles[4:8] == ["Shell history", "pip builds", "uv cooldown per project", "uv builds"]
+    assert [a.id for a in plan.actions if a.opt_in_only] == [9, 14, 15]
     assert "github oauth token (1)" in titles
 
 
@@ -152,7 +161,8 @@ def test_findings_outside_home_are_advice(home: Path, tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("only", "ids"),
     [
-        (None, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11]),
+        (None, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13]),
+        ("migrate:ai-config:~/.claude.json,12", [12, 14]),
         ("1,3", [1, 3]),
         ("2-4, 11", [2, 3, 4, 11]),
         ("npm-config, perm:~/.aws", [1, 4]),
@@ -215,7 +225,11 @@ def test_dry_run_changes_nothing(home: Path) -> None:
 def test_settings_actions_explain_trade_offs_and_opt_ins(home: Path) -> None:
     _, _, plan = _plan(home)
     for action in plan.actions:
-        if action.kind is Kind.SETTINGS:
+        if action.kind is Kind.MIGRATE:
+            assert action.note is not None
+            assert action.note.startswith("Trade-off: ")
+            assert "honeyjar exec --secret" in action.note
+        elif action.kind is Kind.SETTINGS:
             assert action.note is not None
             assert action.note.startswith("Trade-off: ")
             assert action.key == action.reason.split(":")[0] + "-config"
@@ -260,7 +274,7 @@ def test_apply_all_then_undo_restores_everything(home: Path) -> None:
     result = _cli("harden", "--home", str(home), "--apply", answers="a\n")
     assert result.exit_code == 0, result.output
     text = _plain(result)
-    assert "Applied 10 of 10 actions in run" in text
+    assert "Applied 12 of 12 actions in run" in text
     assert "exclude-newer" not in (home / ".config/uv/uv.toml").read_text()
     assert re.search(
         r"Score 12 → \d+ \(\+\d+\)\. Snapshots \S+ \(before\) and \S+ \(after\)\.", text
@@ -270,7 +284,8 @@ def test_apply_all_then_undo_restores_everything(home: Path) -> None:
     assert (home / ".netrc").stat().st_mode & 0o777 == 0o600
     npmrc = (home / ".npmrc").read_text()
     assert npmrc.endswith("ignore-scripts=true\nmin-release-age=7\n")
-    assert "_authToken=FAKE-npm-token-honeyjar-0001" in npmrc
+    assert "_authToken=${NPM_TOKEN?}" in npmrc
+    assert "FAKE-" not in npmrc
     assert "FAKE-history" not in (home / ".zsh_history").read_text()
     assert (home / ".zsh_history").read_text().count("\n") == 2
     assert (
@@ -289,6 +304,7 @@ def test_apply_all_then_undo_restores_everything(home: Path) -> None:
     assert f"Run {run.id} undone." in _plain(undone)
     assert tree_state(home, include_honeyjar=False) == original
     assert list_runs(home)[0][0].status == "undone"
+    assert Vault(home, keychain.default_store(keychain.VAULT_SERVICE)).items() == []
     assert "already undone" in _plain(_cli("undo", run.id, "--home", str(home)))
 
 
@@ -296,8 +312,9 @@ def test_apply_is_idempotent(home: Path) -> None:
     _cli("harden", "--home", str(home), "--apply", answers="a\n")
     after_first = tree_state(home, include_honeyjar=False)
     _, _, plan = _plan(home)
-    assert [a.id for a in plan.actions] == [1]  # only the opt-in uv action is left
-    assert plan.actions[0].opt_in_only
+    # only the opt-in actions are left: uv-config and the two AI tool configs
+    assert [a.id for a in plan.actions] == [1, 2, 3]
+    assert all(a.opt_in_only for a in plan.actions)
     second = _cli("harden", "--home", str(home), "--apply")
     assert "Nothing to apply." in _plain(second)
     assert tree_state(home, include_honeyjar=False) == after_first
@@ -346,13 +363,13 @@ def test_only_and_end_of_input(home: Path) -> None:
 
 
 def test_no_keychain_refuses_content_changes(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(keychain, "default_store", lambda: None)
+    monkeypatch.setattr(keychain, "default_store", lambda _service=keychain.SERVICE: None)
     npmrc = (home / ".npmrc").read_bytes()
     result = _cli("harden", "--home", str(home), "--apply", answers="a\n")
     assert "No OS keychain is available" in result.output
     assert (
         "Skipping npm-config, pnpm-config, yarn-config, bun-config, pip-config, "
-        "history:~/.bash_history, history:~/.zsh_history."
+        "history:~/.bash_history, history:~/.zsh_history, migrate:npm, migrate:pypi."
     ) in _plain(result)
     assert "Applied 3 of 3 actions" in _plain(result)
     assert (home / ".npmrc").read_bytes() == npmrc
@@ -389,16 +406,18 @@ def test_interrupted_apply_can_be_undone(home: Path, monkeypatch: pytest.MonkeyP
         real_write(path, data, mode=mode)
 
     monkeypatch.setattr(harden_mod, "atomic_write", crash_on_second)
-    outcome = apply_actions(plan.actions, ctx, backups)
+    vault = Vault(home, keychain.MemoryStore())
+    outcome = apply_actions(plan.actions, ctx, backups, vault=vault)
     assert [a.id for a, _ in outcome.skipped] == [5]
     assert outcome.run is not None
     run = Run.load(outcome.run.directory)
     pending = [e for e in run.entries if e.state == "pending"]
     assert [e.path for e in pending] == [".config/pnpm/config.yaml"]
     monkeypatch.setattr(harden_mod, "atomic_write", real_write)
-    result = undo_run(run, home, backups)
+    result = undo_run(run, home, backups, vault=vault)
     assert result.refused == []
     assert tree_state(home, include_honeyjar=False) == original
+    assert vault.items() == []
 
 
 def test_undo_refuses_changed_files_unless_forced(home: Path) -> None:
@@ -436,7 +455,7 @@ def test_undo_selection_errors(home: Path) -> None:
 
 def test_undo_without_keychain(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _cli("harden", "--home", str(home), "--apply", "--only", "4", answers="y\n")
-    monkeypatch.setattr(keychain, "default_store", lambda: None)
+    monkeypatch.setattr(keychain, "default_store", lambda _service=keychain.SERVICE: None)
     result = _cli("undo", "--home", str(home))
     assert result.exit_code == 2
     assert "No OS keychain" in result.output
@@ -500,10 +519,14 @@ def test_no_secret_in_subprocess_arguments_or_output(
     planted_secrets: list[PlantedSecret],
 ) -> None:
     fake = FakeSecurity()
-    store = keychain.MacKeychain(tmp_path / "test.keychain-db")
+    stores = {
+        service: keychain.MacKeychain(tmp_path / "test.keychain-db", service=service)
+        for service in (keychain.SERVICE, keychain.VAULT_SERVICE)
+    }
     monkeypatch.setattr(keychain, "_run", fake)
-    monkeypatch.setattr(keychain, "default_store", lambda: store)
+    monkeypatch.setattr(keychain, "default_store", lambda service=keychain.SERVICE: stores[service])
     applied = _cli("harden", "--home", str(home), "--apply", answers="a\n")
+    assert {"npm", "pypi", "pypi-testpypi"} <= set(fake.items)  # migrated on stdin, hex-encoded
     undone = _cli("undo", "--home", str(home))
     assert applied.exit_code == 0, applied.output
     assert undone.exit_code == 0, undone.output
@@ -579,11 +602,16 @@ def test_only_marks_unselected_actions(home: Path) -> None:
     assert statuses[1] == "skipped (not selected)"
     assert statuses[8] == "opt-in: add with --only uv-config"
     assert statuses.count("selected") == 2
-    assert statuses.count("skipped (not selected)") == len(statuses) - 3
+    # the cell wraps; the ID itself stays whole
+    assert statuses[13].startswith("opt-in: add with --only")
+    assert statuses[13].endswith("migrate:ai-config:~/.claude.json")
+    assert statuses.count("skipped (not selected)") == len(statuses) - 5
 
 
 def test_no_status_column_when_everything_is_selected(home: Path) -> None:
-    (home / ".config/uv/uv.toml").unlink()  # its action is opt-in, so not selected by default
+    # opt-in actions are not selected by default
+    for rel in (".config/uv/uv.toml", ".claude.json", ".codex/auth.json"):
+        (home / rel).unlink()
     text = _plain(_cli("harden", "--home", str(home)))
     header = next(line for line in text.splitlines() if "Reversible" in line)
     assert "Status" not in header
@@ -636,6 +664,10 @@ def test_actions_have_stable_ids(home: Path) -> None:
         "uv-config",
         "history:~/.bash_history",
         "history:~/.zsh_history",
+        "migrate:npm",
+        "migrate:pypi",
+        "migrate:ai-config:~/.claude.json",
+        "migrate:ai-config:~/.codex/auth.json",
     ]
     text = _plain(_cli("harden", "--home", str(home)))
     assert column_cells(text, "ID", "File", "#")[3] == "npm-config"
