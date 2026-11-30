@@ -17,7 +17,19 @@ honeyjar undo --list               # list runs; offers to delete runs older than
 Every plan row shows the file, the change, why, and whether it is reversible
 (every action is). Things that need a login, a key rotation or a human decision
 are listed separately under **Advice (not automated)** and are never done for
-you. With `q`, honeyjar stops asking and applies only the actions already
+you.
+
+Settings and permissions that already meet honeyjar's target are listed under
+**Already in place**, so nothing disappears from the plan without explanation.
+For example: "npm-config: ignore-scripts already enabled in ~/.npmrc" or
+"perm:~/.ssh: already 700". Credential files that are already private are
+summarised in one line. Settings left out because the installed version
+cannot use them appear as upgrade advice instead.
+
+On a terminal wide enough to show every ID and path on one line, the plan is
+a table. On a narrower one, each action is a block with its ID and then
+File, Change, Why, Reversible and Status on separate lines, so a path is never
+split across lines. With `q`, honeyjar stops asking and applies only the actions already
 answered `y`.
 
 Every action has a stable ID that does not change when other actions come or
