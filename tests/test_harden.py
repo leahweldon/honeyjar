@@ -575,3 +575,18 @@ def test_user_level_uv_cooldown_is_opt_in(home: Path) -> None:
     assert "exclude-newer" not in (home / ".config/uv/uv.toml").read_text()
     applied = _plain(_cli("harden", "--home", str(home), "--apply", "--only", "1", answers="y\n"))
     assert 'applied #1: ~/.config/uv/uv.toml set exclude-newer = "1 week"' in applied
+
+
+def test_settings_only_changes_explain_the_unchanged_score(home: Path) -> None:
+    text = _plain(_cli("harden", "--home", str(home), "--apply", "--only", "4", answers="y\n"))
+    assert "Findings unchanged, so the score stays at 12" in text
+    assert "Score 12 → 12" not in text
+    assert re.search(r"Snapshots \S+ \(before\) and \S+ \(after\)\.", text)
+
+
+def test_permission_fixes_show_the_score_change(home: Path) -> None:
+    text = _plain(_cli("harden", "--home", str(home), "--apply", "--only", "2", answers="y\n"))
+    # A finding's risk changed (.netrc is no longer world-readable), so the score line is
+    # shown even though the rounded score may not move.
+    assert re.search(r"Score 12 → \d+ \((\+\d+|±0)\)\.", text)
+    assert "Findings unchanged" not in text

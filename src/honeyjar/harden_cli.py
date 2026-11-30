@@ -13,6 +13,7 @@ from rich.text import Text
 from honeyjar import keychain, snapshots
 from honeyjar.backup import RETENTION_DAYS, BackupError, Backups, Run, delete_run, list_runs
 from honeyjar.detectors.base import ScanContext
+from honeyjar.diff import compare
 from honeyjar.harden import (
     Action,
     Plan,
@@ -174,14 +175,27 @@ def run_harden(
             f"\nApplied {len(outcome.applied)} of {len(chosen)} actions in run "
             f"[bold]{outcome.run.id}[/bold]. Undo with `honeyjar undo {outcome.run.id}`."
         )
+    console.print(score_summary(before, after))
+    _hint_old_runs(ctx, console)
+    return 0 if not outcome.skipped else 1
+
+
+def score_summary(before: snapshots.Snapshot, after: snapshots.Snapshot) -> str:
+    """The score change, or why there is none when no finding changed."""
+    diff = compare(before, after)
+    if not (diff.fixed or diff.new or diff.risk_changed):
+        return (
+            f"Findings unchanged, so the score stays at {after.score}: package-manager "
+            "settings reduce future risk but do not remove existing credentials "
+            "(see docs/scoring.md). "
+            f"Snapshots {before.id} (before) and {after.id} (after)."
+        )
     change = after.score - before.score
     delta = f"+{change}" if change > 0 else str(change) if change < 0 else "±0"
-    console.print(
+    return (
         f"Score {before.score} → {after.score} ({delta}). "
         f"Snapshots {before.id} (before) and {after.id} (after)."
     )
-    _hint_old_runs(ctx, console)
-    return 0 if not outcome.skipped else 1
 
 
 def _hint_old_runs(ctx: ScanContext, console: Console) -> None:
