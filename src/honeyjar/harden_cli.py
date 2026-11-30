@@ -20,6 +20,7 @@ from honeyjar.harden import (
     Plan,
     apply_actions,
     build_plan,
+    is_tripwire_run,
     select,
     undo_message,
     undo_run,
@@ -277,7 +278,8 @@ def score_summary(before: snapshots.Snapshot, after: snapshots.Snapshot) -> str:
 
 def _hint_old_runs(ctx: ScanContext, console: Console) -> None:
     runs, _ = list_runs(ctx.home)
-    old = [r for r in runs if r.is_older_than(RETENTION_DAYS, datetime.now(UTC))]
+    old = [r for r in runs if r.is_older_than(RETENTION_DAYS, datetime.now(UTC))
+           and not (is_tripwire_run(r) and r.status != "undone")]  # fmt: skip
     if old:
         console.print(
             f"{len(old)} backup run(s) are older than {RETENTION_DAYS} days; "
@@ -287,7 +289,7 @@ def _hint_old_runs(ctx: ScanContext, console: Console) -> None:
 
 def _find_run(runs: list[Run], ref: str | None) -> Run:
     if ref is None:
-        active = [r for r in runs if r.status != "undone"]
+        active = [r for r in runs if r.status != "undone" and not is_tripwire_run(r)]
         if not active:
             raise BackupError("no run to undo")
         return active[-1]
@@ -315,10 +317,13 @@ def list_and_prune(
     now = datetime.now(UTC)
     for run in runs:
         age = " (older than 30 days)" if run.is_older_than(RETENTION_DAYS, now) else ""
+        kind = " (tripwire)" if is_tripwire_run(run) else ""
         table.add_row(run.id, f"{run.created_at:%Y-%m-%d %H:%M:%S}", str(len(run.entries)),
-                      run.status + age)  # fmt: skip
+                      run.status + kind + age)  # fmt: skip
     console.print(table)
-    old = [r for r in runs if r.is_older_than(RETENTION_DAYS, now)]
+    # Planted decoys stay for months; their runs are kept until the decoys are removed.
+    old = [r for r in runs if r.is_older_than(RETENTION_DAYS, now)
+           and not (is_tripwire_run(r) and r.status != "undone")]  # fmt: skip
     if old and confirm_delete(
         f"Delete {len(old)} backup run(s) older than {RETENTION_DAYS} days, with their "
         "encrypted backups and keychain keys? They can no longer be undone."
@@ -343,6 +348,12 @@ def run_undo(ctx: ScanContext, ref: str | None, *, force: bool, console: Console
     if run.status == "undone":
         console.print(f"Run {run.id} was already undone.")
         return 0
+    if is_tripwire_run(run):
+        console.print(
+            f"[red]Error:[/red] run {run.id} planted tripwire decoys; remove them with "
+            "`honeyjar tripwire remove` so the decoy registry stays in step."
+        )
+        return 2
     store = keychain.default_store()
     if run.needs_key and store is None:
         console.print(f"[red]Error:[/red] {NO_KEYCHAIN}")

@@ -68,6 +68,7 @@ class Kind(StrEnum):
     SETTINGS = "settings"
     HISTORY = "history"
     MIGRATE = "migrate"
+    TRIPWIRE = "tripwire"
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +215,7 @@ _PREFIX = {
     Kind.HISTORY: "history",
     Kind.SETTINGS: "settings",
     Kind.MIGRATE: "migrate",
+    Kind.TRIPWIRE: "tripwire",
 }
 
 #: In a skip set: leave the whole tool alone.
@@ -692,23 +694,47 @@ def undo_run(
     for entry in reversed(run.entries):
         if entry.state == "restored":
             continue
-        try:
-            problem = _undo_one(entry, run, home, backups, force=force)
-            if problem is None:
-                problem = _undo_extras(entry, vault)
-        except (OSError, BackupError) as exc:
-            problem = _reason(exc)
+        problem = undo_entry(run, entry, home, backups, force=force, vault=vault, now=now)
         if problem is None:
-            entry.state = "restored"
             outcome.restored.append(entry)
         else:
             outcome.refused.append((entry, problem))
-        run.save()
+    return outcome
+
+
+def undo_entry(
+    run: Run,
+    entry: Entry,
+    home: Path,
+    backups: Backups,
+    *,
+    force: bool = False,
+    vault: Vault | None = None,
+    now: datetime | None = None,
+) -> str | None:
+    """Restore one entry of a run. Returns why it was refused, or None."""
+    try:
+        problem = _undo_one(entry, run, home, backups, force=force)
+        if problem is None:
+            problem = _undo_extras(entry, vault)
+    except (OSError, BackupError) as exc:
+        problem = _reason(exc)
+    if problem is None:
+        mark_restored(run, entry, now)
+    return problem
+
+
+def mark_restored(run: Run, entry: Entry, now: datetime | None = None) -> None:
+    """Record ``entry`` as restored, and the run as undone once every entry is."""
+    entry.state = "restored"
     if all(e.state == "restored" for e in run.entries):
         run.status = "undone"
         run.undone_at = (now or datetime.now(UTC)).astimezone(UTC).replace(microsecond=0)
-        run.save()
-    return outcome
+    run.save()
+
+
+def is_tripwire_run(run: Run) -> bool:
+    return bool(run.entries) and all(e.kind == Kind.TRIPWIRE.value for e in run.entries)
 
 
 def _undo_one(entry: Entry, run: Run, home: Path, backups: Backups, *, force: bool) -> str | None:

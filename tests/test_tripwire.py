@@ -2,16 +2,100 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+from pathlib import Path
 
 import pytest
+from rich.text import Text
+from typer.testing import CliRunner, Result
 
-from honeyjar.tripwire import tokens
+from honeyjar import keychain
+from honeyjar.backup import Backups, list_runs
+from honeyjar.cli import app
+from honeyjar.detectors.base import ScanContext
+from honeyjar.tripwire import core, tokens
+from honeyjar.tripwire.decoys import (
+    KINDS,
+    plan_decoys,
+    read_canary,
+    strip_aws_profile,
+    strip_npm_scope,
+)
+from honeyjar.tripwire.registry import REGISTRY, Registry
+
+runner = CliRunner()
+
 
 KEY = b"k" * 32
 
 
+CANARY_KEY_ID = "AKIAZZCANARY0000TEST"
+
+
+CANARY_SECRET = "FAKEcanarySecret0000000000000000000000ab"  # 40 characters
+
+
+def _cli(*args: str, answers: str = "") -> Result:
+    return runner.invoke(app, list(args), input=answers, env={"COLUMNS": "200"})
+
+
+def _plain(result: Result) -> str:
+    return Text.from_ansi(result.output).plain
+
+
+def _tree(home: Path) -> dict[str, tuple[str, int]]:
+    state = {}
+    for path in sorted(home.rglob("*")):
+        rel = path.relative_to(home).as_posix()
+        if rel.split("/")[0] == ".honeyjar":
+            continue
+        digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "dir"
+        state[rel] = (digest, path.lstat().st_mode & 0o7777)
+    return state
+
+
+def _backups(ctx: ScanContext) -> Backups:
+    return Backups(ctx.home, ctx.key or b"", keychain.default_store())
+
+
+def _plant(home: Path, *extra: str) -> None:
+    """Plant decoys through the API; accepts --only and --canary-aws like the CLI will."""
+    args = list(extra)
+    kinds = args[args.index("--only") + 1].split(",") if "--only" in args else list(KINDS)
+    canary = None
+    if "--canary-aws" in args:
+        canary = read_canary(Path(args[args.index("--canary-aws") + 1]).read_text())
+    ctx = ScanContext.create(home)
+    planted = {d.kind for d in Registry.load(home).active()}
+    planned, _ = plan_decoys(home, ctx.key or b"", planted, kinds=kinds, canary=canary)
+    backups = _backups(ctx)
+    result = core.plant(ctx, planned, core.to_actions(planned, backups.hash), backups)
+    assert not result.skipped, result.skipped
+
+
+def _remove(home: Path, *ids: str, force: bool = False) -> dict[str, str | None]:
+    ctx = ScanContext.create(home)
+    decoys = [d for d in Registry.load(home).decoys
+              if not ids or any(d.id.startswith(i) for i in ids)]  # fmt: skip
+    return {d.id: problem for d, problem in core.remove(ctx, decoys, _backups(ctx), force=force)}
+
+
+def _registry(home: Path) -> Registry:
+    return Registry.load(home)
+
+
+def _whole_files(home: Path) -> list[Path]:
+    return [d.file(home) for d in _registry(home).active() if d.whole_file]
+
+
+@pytest.fixture
+def home(fake_home: Path) -> Path:
+    return fake_home
+
+
 # --- decoy values ---
+
 
 SHAPES = {
     "github": (tokens.github_token, r"ghp_[A-Za-z0-9]{36}"),
@@ -55,3 +139,139 @@ def test_checksum_check_accepts_a_correct_checksum() -> None:
 def test_real_looking_values_are_not_decoys() -> None:
     for value in ("FAKE-npm-token-honeyjar-0001", "ghp_" + "x" * 36, "AKIAIOSFODNN7EXAMPLE", ""):
         assert not tokens.is_decoy_value(value, KEY)
+
+
+# --- planting and removing ---
+
+
+def test_plan_lists_four_decoys_and_changes_nothing(home: Path) -> None:
+    before = _tree(home)
+    planned, notes = plan_decoys(home, KEY, set())
+    assert [p.id for p in planned] == [
+        "aws-profile:backup-admin", "npm-scope:@billing-internal",
+        "token-file:~/.config/release-bot/token", "dotenv:~/projects/legacy-billing-api/.env",
+    ]  # fmt: skip
+    assert notes == []
+    assert _tree(home) == before
+
+
+def test_plant_and_remove_round_trip_is_byte_identical(home: Path) -> None:
+    original = _tree(home)
+    _plant(home)
+    registry = _registry(home)
+    assert sorted(d.kind for d in registry.decoys) == ["aws-profile", "dotenv", "npm-scope",
+                                                       "token-file"]  # fmt: skip
+    assert (home / REGISTRY).stat().st_mode & 0o777 == 0o600
+    assert "[backup-admin]" in (home / ".aws/credentials").read_text()
+    for path in _whole_files(home):
+        assert path.stat().st_mode & 0o777 == 0o600
+    honeyjar_files = b"".join(p.read_bytes() for p in (home / ".honeyjar").rglob("*")
+                              if p.is_file())  # fmt: skip
+    for path in _whole_files(home):
+        for value in re.findall(rb"(?:AKIA|ghp_|sk_live_)[A-Za-z0-9]+", path.read_bytes()):
+            assert value not in honeyjar_files
+    assert set(_remove(home).values()) == {None}
+    assert _tree(home) == original
+    assert _registry(home).decoys == []
+    [run], _ = list_runs(home)
+    assert run.status == "undone"
+
+
+def test_plan_skips_planted_kinds_and_taken_names(home: Path) -> None:
+    _plant(home, "--only", "token-file")
+    (home / ".aws/config").write_text("[profile backup-admin]\nregion = eu-west-1\n")
+    (home / "projects/legacy-billing-api").mkdir()
+    planned, notes = plan_decoys(home, KEY, {d.kind for d in _registry(home).active()})
+    assert [p.id for p in planned] == ["aws-profile:prod-backup", "npm-scope:@billing-internal",
+                                       "dotenv:~/projects/billing-api-old/.env"]  # fmt: skip
+    assert notes == ["token-file: already planted"]
+    with pytest.raises(ValueError, match="unknown decoy kind: ssh"):
+        plan_decoys(home, KEY, set(), kinds=["ssh"])
+
+
+def test_remove_cuts_decoys_out_of_files_changed_since(home: Path) -> None:
+    before_npmrc = (home / ".npmrc").read_text()
+    before_aws = (home / ".aws/credentials").read_text()
+    _plant(home, "--only", "aws,npm")
+    with (home / ".npmrc").open("a") as handle:
+        handle.write("save-exact=true\n")
+    with (home / ".aws/credentials").open("a") as handle:
+        handle.write("\n[work]\naws_access_key_id = AKIAFAKEWORK00000001\n")
+    assert set(_remove(home).values()) == {None}
+    assert (home / ".npmrc").read_text() == before_npmrc + "save-exact=true\n"
+    assert (home / ".aws/credentials").read_text() == (
+        before_aws + "\n[work]\naws_access_key_id = AKIAFAKEWORK00000001\n"
+    )
+
+
+def test_changed_decoy_file_needs_force(home: Path) -> None:
+    _plant(home, "--only", "token-file")
+    [path] = _whole_files(home)
+    path.write_text("edited\n")
+    [problem] = _remove(home).values()
+    assert problem is not None
+    assert "use --force" in problem
+    assert _registry(home).decoys[0].state == "active"
+    assert set(_remove(home, force=True).values()) == {None}
+    assert not path.exists()
+
+
+def test_missing_files_are_created_and_removed(tmp_path: Path) -> None:
+    home = tmp_path / "empty"
+    home.mkdir()
+    _plant(home)
+    assert (home / ".aws/credentials").read_text().startswith("[backup-admin]\n")
+    assert (home / "legacy-billing-api/.env").exists()
+    _remove(home)
+    assert sorted(p.name for p in home.iterdir()) == [".honeyjar"]
+
+
+def test_plant_canary_api(home: Path, tmp_path: Path) -> None:
+    original = _tree(home)
+    _plant(home, "--canary-aws", str(_canary_file(tmp_path)))
+    [decoy] = _registry(home).decoys
+    assert decoy.kind == "canary-aws"
+    assert CANARY_SECRET in (home / ".aws/credentials").read_text()
+    _remove(home)
+    assert _tree(home) == original
+
+
+def test_strip_helpers_refuse_values_that_are_not_ours() -> None:
+    text = "[default]\nx = 1\n\n[backup-admin]\naws_access_key_id = REAL\n"
+    assert strip_aws_profile(text, "backup-admin", lambda _v: False) is None
+    assert strip_aws_profile(text, "missing", lambda _v: True) is None
+    assert strip_aws_profile(text, "backup-admin", lambda _v: True) == "[default]\nx = 1\n"
+    npmrc = "a=b\n\n@s:registry=https://h/\n//h/:_authToken=T\n"
+    assert strip_npm_scope(npmrc, "@s h", lambda _v: False) is None
+    assert strip_npm_scope(npmrc, "@s h", lambda _v: True) == "a=b\n"
+
+
+def test_honeyjar_undo_leaves_tripwire_runs_alone(home: Path) -> None:
+    _plant(home, "--only", "token-file")
+    [run], _ = list_runs(home)
+    assert "no run to undo" in _plain(_cli("undo", "--home", str(home)))
+    refused = _cli("undo", run.id, "--home", str(home))
+    assert refused.exit_code == 2
+    assert "honeyjar tripwire remove" in _plain(refused)
+    assert "(tripwire)" in _plain(_cli("undo", "--list", "--home", str(home)))
+
+
+# --- canarytokens.org keys ---
+
+
+def _canary_file(tmp_path: Path) -> Path:
+    path = tmp_path / "canary-credentials"
+    path.write_text(f"[default]\naws_access_key_id = {CANARY_KEY_ID}\n"
+                    f"aws_secret_access_key = {CANARY_SECRET}\nregion = us-east-2\n")  # fmt: skip
+    return path
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [("not ini", "not an AWS credentials file"),
+     ("[x]\nregion = a\n", "no aws_access_key_id"),
+     ("[x]\naws_access_key_id = nope\naws_secret_access_key = short\n", "shape")],
+)  # fmt: skip
+def test_bad_canary_files(text: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        read_canary(text)
