@@ -296,7 +296,9 @@ It fixes three things:
 The plan explains the trade-off of each package-manager setting and how to opt
 a project or package back in; see [docs/hardening.md](docs/hardening.md#trade-offs-and-opting-back-in).
 Anything that needs a login, a rotation or a judgement call is listed as advice
-and never automated.
+and never automated. Settings and permissions that are already fine are listed
+under "Already in place". On narrow terminals the plan switches from a table
+to one block per action, so paths are never split.
 
 Before changing a file's content, honeyjar backs it up to
 `~/.honeyjar/backups/<run-id>/`, encrypted with AES-256-GCM. The key is held
@@ -320,60 +322,65 @@ honeyjar harden --home fake_home
 ```text
 Hardening plan for fake_home
 Plan
-#   ID                  File                Change              Why                 Reversible       Status
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-1   perm:~/.aws         ~/.aws              chmod 700           credential folder   yes              selected
-                                            (currently 755)     is readable or
-                                                                writable by other
-                                                                users
-2   perm:~/.netrc       ~/.netrc            chmod 600           credential file     yes              selected
-                                            (currently 644)     is readable or
-                                                                writable by other
-                                                                users
-3   npm-config          ~/.npmrc            set                 npm: block          yes, backed up   selected
-                                            ignore-scripts=tr   install scripts
-                                            ue                  and versions
-                                                                newer than 7 days
-                                                                (min-release-age
-                                                                needs npm 11.10+)
-4   pnpm-config         ~/.config/pnpm/co   set                 pnpm: hold back     yes, backed up   selected
-                        nfig.yaml           minimumReleaseAge   versions newer
-                                            : 10080,            than 7 days and
-                                            dangerouslyAllowA   keep dependency
-                                            llBuilds: false     builds opt-in
-5   yarn-config         ~/.yarnrc.yml       set                 yarn: keep          yes, backed up   selected
-                                            npmMinimalAgeGate   dependency
-                                            : "1w"              scripts off and
-                                                                hold back
-                                                                versions newer
-                                                                than 1 week
-                                                                (npmMinimalAgeGat
-                                                                e needs Yarn
-                                                                4.10+; older Yarn
-                                                                rejects unknown
-                                                                settings)
-6   bun-config          ~/.bunfig.toml      set [install]       bun: hold back      yes, backed up   selected
-                                            minimumReleaseAge   versions newer
-                                            = 604800            than 7 days
-                                                                (dependency
-                                                                scripts are
-                                                                already opt-in)
-7   uv-config           ~/.config/uv/uv.t   set exclude-newer   uv: hold back       yes, backed up   opt-in: add with
-                        oml                 = "1 week"          uploads newer                        --only uv-config
-                                                                than 1 week in
-                                                                EVERY uv project
-                                                                on this machine
-                                                                (relative values
-                                                                need uv 0.9.17+);
-                                                                opt-in only
-8   history:~/.bash_h   ~/.bash_history     remove 2 lines      shell history       yes, backed up   selected
-    istory                                  (2, 3)              keeps secrets
-                                                                typed on the
-                                                                command line
-9   history:~/.zsh_hi   ~/.zsh_history      remove 2 lines      shell history       yes, backed up   selected
-    story                                   (2, 3)              keeps secrets
-                                                                typed on the
-                                                                command line
+#   ID                        File                         Change             Why                Reversible     Status
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+1   perm:~/.aws               ~/.aws                       chmod 700          credential         yes            selected
+                                                           (currently 755)    folder is
+                                                                              readable or
+                                                                              writable by
+                                                                              other users
+2   perm:~/.netrc             ~/.netrc                     chmod 600          credential file    yes            selected
+                                                           (currently 644)    is readable or
+                                                                              writable by
+                                                                              other users
+3   npm-config                ~/.npmrc                     set                npm: block         yes, backed    selected
+                                                           ignore-scripts=…   install scripts    up
+                                                                              and versions
+                                                                              newer than 7
+                                                                              days
+                                                                              (min-release-age
+                                                                              needs npm
+                                                                              11.10+)
+4   pnpm-config               ~/.config/pnpm/config.yaml   set                pnpm: hold back    yes, backed    selected
+                                                           minimumReleaseA…   versions newer     up
+                                                           10080,             than 7 days and
+                                                           dangerouslyAllo…   keep dependency
+                                                           false              builds opt-in
+5   yarn-config               ~/.yarnrc.yml                set                yarn: keep         yes, backed    selected
+                                                           npmMinimalAgeGa…   dependency         up
+                                                           "1w"               scripts off and
+                                                                              hold back
+                                                                              versions newer
+                                                                              than 1 week
+                                                                              (npmMinimalAgeG…
+                                                                              needs Yarn
+                                                                              4.10+; older
+                                                                              Yarn rejects
+                                                                              unknown
+                                                                              settings)
+6   bun-config                ~/.bunfig.toml               set [install]      bun: hold back     yes, backed    selected
+                                                           minimumReleaseA…   versions newer     up
+                                                           = 604800           than 7 days
+                                                                              (dependency
+                                                                              scripts are
+                                                                              already opt-in)
+7   uv-config                 ~/.config/uv/uv.toml         set                uv: hold back      yes, backed    opt-in: add
+                                                           exclude-newer =    uploads newer      up             with --only
+                                                           "1 week"           than 1 week in                    uv-config
+                                                                              EVERY uv project
+                                                                              on this machine
+                                                                              (relative values
+                                                                              need uv
+                                                                              0.9.17+); opt-in
+                                                                              only
+8   history:~/.bash_history   ~/.bash_history              remove 2 lines     shell history      yes, backed    selected
+                                                           (2, 3)             keeps secrets      up
+                                                                              typed on the
+                                                                              command line
+9   history:~/.zsh_history    ~/.zsh_history               remove 2 lines     shell history      yes, backed    selected
+                                                           (2, 3)             keeps secrets      up
+                                                                              typed on the
+                                                                              command line
 
 Trade-offs and how to opt back in
   npm-config: Trade-off: packages with a build step (native modules, node-gyp) will not build, and new releases, including urgent fixes, arrive 7 days late. Opt back in: one install: `npm install --ignore-scripts=false`; one package: `npm rebuild <pkg> --ignore-scripts=false`; one project: `ignore-scripts=false` in its .npmrc; skip the cooldown for some packages (npm 12+): `min-release-age-exclude[]=<pkg or glob>`.
@@ -381,6 +388,17 @@ Trade-offs and how to opt back in
   yarn-config: Trade-off: dependencies with postinstall scripts are not built, and new releases arrive a week late. Opt back in: `"dependenciesMeta": {"<pkg>": {"built": true}}` in the root package.json; exempt from the age gate: `npmPreapprovedPackages: [<pkg or glob>]` in the project's .yarnrc.yml.
   bun-config: Trade-off: new releases, including urgent fixes, arrive 7 days late. Opt back in: builds: `bun pm trust <pkg>` or `"trustedDependencies": [...]` in package.json (it replaces Bun's built-in list); cooldown: `minimumReleaseAgeExcludes = ["<pkg>"]` under [install], or `bun install --minimum-release-age-excludes <pkg>` for one install.
   uv-config: Trade-off: a user-level cutoff applies to every uv project: a project whose uv.lock includes packages newer than the cutoff can fail to resolve (uv reports a global exclude-newer cutoff). Prefer a per-project cooldown (see advice). Opt back in: exempt one project: `exclude-newer = false` in its [tool.uv]; one command: `--exclude-newer false`; exempt packages: `exclude-newer-package = { <pkg> = false }`.
+
+Already in place
+  perm:~/.ssh: already 700
+  perm:~/.docker: already 700
+  perm:~/.kube: already 700
+  perm:~/.honeyjar: already 700
+  perm:~/.azure: already 700
+  perm:~/.config/gh: already 700
+  perm:~/.config/gcloud: already 700
+  perm: 22 credential files are already readable only by you
+  yarn-config: enableScripts already off in ~/.yarnrc.yml
 
 Advice (not automated)
   npm version unknown: `/usr/local/bin/npm --version` did not report a version, so honeyjar skipped the npm settings that need a minimum version. Check the version yourself.

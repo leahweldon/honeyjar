@@ -51,6 +51,8 @@ class ToolSettings:
     check_version: bool = True
     #: Planned but never applied unless selected explicitly with --only.
     opt_in_only: bool = False
+    #: Each setting honeyjar manages, and how to say it is already in place.
+    satisfied: Mapping[str, str] = field(default_factory=dict)
 
     def create_path(self, home: Path, platform: str) -> str:
         """Where to create the per-user config when the tool has none."""
@@ -291,6 +293,10 @@ TOOLS: Sequence[ToolSettings] = (
         "`min-release-age-exclude[]=<pkg or glob>`",
         commands=("npm",),
         minimums={"min-release-age": (11, 10, 0)},
+        satisfied={
+            "ignore-scripts": "ignore-scripts already enabled",
+            "min-release-age": "min-release-age already 7 days or more",
+        },
     ),
     ToolSettings(
         "pnpm",
@@ -304,6 +310,10 @@ TOOLS: Sequence[ToolSettings] = (
         "`minimumReleaseAgeExclude: [<pkg>]`",
         commands=("pnpm",),
         tool_minimum=(11, 0, 0),
+        satisfied={
+            "minimumReleaseAge": "minimumReleaseAge already 7 days or more",
+            "dangerouslyAllowAllBuilds": "dangerouslyAllowAllBuilds already off",
+        },
     ),
     ToolSettings(
         "yarn", (".yarnrc.yml",), edit_yarnrc,
@@ -316,6 +326,10 @@ TOOLS: Sequence[ToolSettings] = (
         ".yarnrc.yml",
         commands=("yarn",),
         check_version=False,
+        satisfied={
+            "enableScripts": "enableScripts already off",
+            "npmMinimalAgeGate": "npmMinimalAgeGate already set",
+        },
     ),
     ToolSettings(
         "bun", (".bunfig.toml",), edit_bunfig,
@@ -326,6 +340,7 @@ TOOLS: Sequence[ToolSettings] = (
         "under [install], or `bun install --minimum-release-age-excludes <pkg>` for one install",
         commands=("bun",),
         minimums={"minimumReleaseAge": (1, 3, 0)},
+        satisfied={"minimumReleaseAge": "minimumReleaseAge already 7 days or more"},
     ),
     ToolSettings(
         "pip",
@@ -339,6 +354,7 @@ TOOLS: Sequence[ToolSettings] = (
         "configuration including index settings",
         commands=("pip3", "pip"),
         minimums={"uploaded-prior-to": (26, 1, 0)},
+        satisfied={"uploaded-prior-to": "uploaded-prior-to already set"},
     ),
     ToolSettings(
         "uv", (".config/uv/uv.toml",), edit_uv_toml,
@@ -352,5 +368,6 @@ TOOLS: Sequence[ToolSettings] = (
         commands=("uv",),
         minimums={"exclude-newer": (0, 9, 17)},
         opt_in_only=True,
+        satisfied={"exclude-newer": "exclude-newer already set"},
     ),
 )  # fmt: skip
