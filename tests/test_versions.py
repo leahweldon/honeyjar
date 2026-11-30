@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -10,11 +12,12 @@ import pytest
 
 from honeyjar import harden as harden_mod
 from honeyjar import keychain
+from honeyjar import versions as versions_mod
 from honeyjar.backup import Backups
 from honeyjar.detectors.base import ScanContext
 from honeyjar.harden import Plan, build_plan
 from honeyjar.scanner import run_scan
-from honeyjar.versions import parse_version, show, tool_version
+from honeyjar.versions import find_executables, parse_version, show, tool_version
 from tests.helpers import fake_tools
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="shell-script fake executables")
@@ -43,10 +46,10 @@ def test_show() -> None:
 
 def test_tool_version_runs_fake_executables(tmp_path: Path) -> None:
     find = fake_tools(tmp_path, {"pip": "26.0.1", "uv": "0.9.17", "npm": "", "bun": "slow"})
-    assert tool_version(str(find("pip"))) == (26, 0, 1)
-    assert tool_version(str(find("uv"))) == (0, 9, 17)
-    assert tool_version(str(find("npm"))) is None
-    assert tool_version(str(find("bun")), timeout=0.2) is None
+    assert tool_version(find("pip")[0]) == (26, 0, 1)
+    assert tool_version(find("uv")[0]) == (0, 9, 17)
+    assert tool_version(find("npm")[0]) is None
+    assert tool_version(find("bun")[0], timeout=0.2) is None
     assert tool_version(str(tmp_path / "missing")) is None
 
 
@@ -80,7 +83,7 @@ def home(tmp_path: Path) -> Path:
 
 def _install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, versions: dict[str, str]) -> Path:
     bin_dir = tmp_path / "bin"
-    monkeypatch.setattr(harden_mod, "find_tool", fake_tools(bin_dir, versions))
+    monkeypatch.setattr(harden_mod, "find_tools", fake_tools(bin_dir, versions))
     return bin_dir
 
 
@@ -100,7 +103,8 @@ def test_old_pip_skips_relative_cooldown(
     assert plan.actions == []
     advice = _advice(plan)
     assert advice["Upgrade pip to 26.1.0 to enable uploaded-prior-to"] == (
-        "pip 26.0.1 is installed; uploaded-prior-to needs 26.1.0 or later, so honeyjar left it out."
+        "pip 26.0.1 is installed; uploaded-prior-to needs 26.1.0 or later, so honeyjar left "
+        "it out. The other settings still apply."
     )
 
 
@@ -178,5 +182,129 @@ def test_tools_not_installed_are_not_run(home: Path) -> None:
 def test_timeout_is_not_extended_by_child_processes(tmp_path: Path) -> None:
     find = fake_tools(tmp_path, {"bun": "slow"})  # the script's `sleep 5` is a child process
     started = time.monotonic()
-    assert tool_version(str(find("bun")), timeout=0.3) is None
+    assert tool_version(find("bun")[0], timeout=0.3) is None
     assert time.monotonic() - started < 2
+
+
+# --- noisy output and npm 10 ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("npm warn cli npm v10.9.4 does not support Node.js v23.1.0\n10.9.4\n", (10, 9, 4)),
+        ("Debugger attached.\npip 21.2.4 from /Library/Python/3.9 (python 3.9)\n", (21, 2, 4)),
+        ("warning: node 18.20.1 is old\n", (18, 20, 1)),
+    ],
+)
+def test_parse_version_prefers_version_lines(output: str, expected: tuple[int, int, int]) -> None:
+    assert parse_version(output) == expected
+
+
+def _script(path: Path, body: str) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "echo 10.9.4",
+        "echo 'npm warn cli npm v10.9.4 does not support Node.js v23.1.0'\necho 10.9.4",
+        "exit 1",  # version unknown: only the cooldown is skipped
+    ],
+)
+def test_npm_10_still_gets_ignore_scripts(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str
+) -> None:
+    npm = _script(tmp_path / "bin/npm", body)
+    monkeypatch.setattr(harden_mod, "find_tools", lambda *c: [npm] if "npm" in c else [])
+    plan = _plan(home)
+    assert _changes(plan) == {".npmrc": "creates file with ignore-scripts=true"}
+    assert [a.key for a in plan.actions] == ["npm-config"]
+    advice = _advice(plan)
+    assert (
+        "Upgrade npm to 11.10.0 to enable min-release-age" in advice
+        or "npm version unknown" in advice
+    )
+
+
+# --- several installs ------------------------------------------------------------
+
+
+def test_find_executables_across_path(tmp_path: Path) -> None:
+    a = _script(tmp_path / "a/pip3", "echo 'pip 21.2.4 from x (python 3.9)'")
+    b = _script(tmp_path / "b/pip3", "echo 'pip 26.0.1 from y (python 3.12)'")
+    (tmp_path / "c").mkdir()
+    (tmp_path / "c/pip3").symlink_to(b)  # same install through a symlink
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d/pip3").write_text("not executable")
+    search = os.pathsep.join(str(tmp_path / d) for d in ("a", "b", "c", "d", "missing"))
+    assert find_executables(["pip3", "pip"], search_path=search, extra_dirs=()) == [a, b]
+    extra = find_executables(["pip3"], search_path="", extra_dirs=[str(tmp_path / "b")])
+    assert extra == [b]
+
+
+def test_apple_shim_needs_developer_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(versions_mod, "developer_dir", lambda: None)
+    assert not versions_mod._usable("/usr/bin/pip3")
+    assert versions_mod._usable("/opt/homebrew/bin/pip3")
+    tools = tmp_path / "CommandLineTools"
+    _script(tools / "usr/bin/pip3", "echo 'pip 21.2.4 from x (python 3.9)'")
+    monkeypatch.setattr(versions_mod, "developer_dir", lambda: tools)
+    assert versions_mod._usable("/usr/bin/pip3")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(versions_mod, "developer_dir", lambda: None)
+    assert versions_mod._usable("/usr/bin/pip3")
+
+
+def test_developer_dir_reads_xcode_select(monkeypatch: pytest.MonkeyPatch) -> None:
+    versions_mod.developer_dir.cache_clear()
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **_kw: subprocess.CompletedProcess(args, 2, "", "")
+    )
+    assert versions_mod.developer_dir() is None
+    versions_mod.developer_dir.cache_clear()
+
+
+def test_pip_settings_follow_the_oldest_install(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    apple = _script(tmp_path / "usr-bin/pip3", "echo 'pip 21.2.4 from /Library/x (python 3.9)'")
+    brew = _script(tmp_path / "brew/pip3", "echo 'pip 26.1 from /opt/x (python 3.13)'")
+    monkeypatch.setattr(harden_mod, "find_tools", lambda *c: [apple, brew] if "pip3" in c else [])
+    plan = _plan(home)
+    assert plan.actions == []
+    advice = _advice(plan)
+    installs = advice["pip installs found"]
+    assert f"{apple} 21.2.4" in installs
+    assert f"{brew} 26.1.0" in installs
+    upgrade = advice["Upgrade pip to 26.1.0 to enable uploaded-prior-to"]
+    assert upgrade.startswith(f"pip 21.2.4 ({apple}, the oldest install) is installed")
+
+
+def test_all_installs_new_enough(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one = _script(tmp_path / "one/pip3", "echo 'pip 26.1 from x (python 3.12)'")
+    two = _script(tmp_path / "two/pip", "echo 'pip 26.2 from y (python 3.13)'")
+    monkeypatch.setattr(harden_mod, "find_tools", lambda *c: [one, two] if "pip3" in c else [])
+    plan = _plan(home)
+    assert [a.key for a in plan.actions] == ["pip-config"]
+    assert "pip installs found" in _advice(plan)
+
+
+def test_one_unknown_install_skips_gated_settings(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    good = _script(tmp_path / "good/pip3", "echo 'pip 26.1 from x (python 3.12)'")
+    broken = _script(tmp_path / "broken/pip3", "exit 1")
+    monkeypatch.setattr(harden_mod, "find_tools", lambda *c: [good, broken] if "pip3" in c else [])
+    plan = _plan(home)
+    assert plan.actions == []
+    advice = _advice(plan)
+    assert f"{broken} (version unknown)" in advice["pip installs found"]
+    assert f"`{broken} --version` did not report a version" in advice["pip version unknown"]

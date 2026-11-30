@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import os
-import shutil
+import re
 import stat
 import sys
 from collections import Counter
@@ -28,7 +28,7 @@ from honeyjar.detectors.history import HistoryDetector
 from honeyjar.files import UnsafePathError, atomic_create, atomic_write, write_private
 from honeyjar.models import PathView, ScanResult
 from honeyjar.settings import CREATED_HEADER, TOOLS, Edit, ToolSettings
-from honeyjar.versions import show, tool_version
+from honeyjar.versions import Version, find_executables, show, tool_version
 
 #: Folders that hold credentials and should be private to their owner.
 CREDENTIAL_DIRS = (
@@ -41,9 +41,9 @@ FILE_MODE = 0o600
 ContentEdit = Callable[[bytes], bytes]
 
 
-def find_tool(command: str) -> str | None:
-    """Path of an installed command, or None. Tests replace this."""
-    return shutil.which(command)
+def find_tools(*commands: str) -> list[str]:
+    """Every install of ``commands`` on PATH and in the usual folders. Tests replace this."""
+    return find_executables(commands)
 
 
 class Kind(StrEnum):
@@ -71,6 +71,8 @@ class Action:
     creates: bool = False
     #: Left out unless chosen explicitly with --only (its side effects reach further).
     opt_in_only: bool = False
+    #: Stable, human-readable ID such as ``npm-config`` or ``perm:~/.ssh``.
+    key: str = ""
 
     @property
     def needs_backup(self) -> bool:
@@ -163,47 +165,77 @@ def _line_list(indexes: list[int]) -> str:
     return shown + (", …" if len(indexes) > 6 else "")
 
 
+_PREFIX = {Kind.PERMISSIONS: "perm", Kind.HISTORY: "history", Kind.SETTINGS: "settings"}
+
 #: In a skip set: leave the whole tool alone.
 SKIP_TOOL = "*"
 
 
-def _version_gate(tool: ToolSettings) -> tuple[bool, frozenset[str], list[AdviceItem]]:
-    """Whether the tool is installed, settings its version cannot use, and advice about it.
+def _version_gate(
+    tool: ToolSettings, view: PathView
+) -> tuple[bool, frozenset[str], list[AdviceItem]]:
+    """Whether the tool is installed, settings its versions cannot use, and advice about it.
 
-    Yarn is never run (``check_version`` is False): a Corepack shim may download it.
+    Every install found is checked and settings follow the oldest, since all
+    of them read the same user config. Yarn is never run (``check_version``
+    is False): a Corepack shim may download it.
     """
-    executable = next((found for c in tool.commands if (found := find_tool(c))), None)
-    if executable is None:
+    executables = find_tools(*tool.commands)
+    if not executables:
         return False, frozenset(), []
     if not tool.check_version or not (tool.minimums or tool.tool_minimum):
         return True, frozenset(), []
-    version = tool_version(executable)
-    if version is None:
+    found = [(exe, tool_version(exe)) for exe in executables]
+    notes: list[AdviceItem] = []
+    if len(found) > 1:
+        listed = "; ".join(
+            f"{view.show(Path(exe))} {show(v) if v else '(version unknown)'}" for exe, v in found
+        )
+        notes.append(AdviceItem(
+            f"{tool.tool} installs found",
+            f"{listed}. They all read the same user config, so honeyjar applies only the "
+            "settings the oldest one supports.",
+        ))  # fmt: skip
+    unknown = [exe for exe, version in found if version is None]
+    if unknown:
         gated = {SKIP_TOOL} if tool.tool_minimum else set(tool.minimums)
-        return True, frozenset(gated), [AdviceItem(
+        names = ", ".join(f"`{view.show(Path(exe))} --version`" for exe in unknown)
+        notes.append(AdviceItem(
             f"{tool.tool} version unknown",
-            f"`{Path(executable).name} --version` did not report a version, so honeyjar skipped "
-            f"the {tool.tool} settings that need a minimum version. Check the version yourself.",
-        )]  # fmt: skip
+            f"{names} did not report a version, so honeyjar skipped the {tool.tool} settings "
+            "that need a minimum version. Check the version yourself.",
+        ))  # fmt: skip
+        return True, frozenset(gated), notes
+    known = [(exe, version) for exe, version in found if version is not None]
+    oldest_exe, version = min(known, key=lambda item: item[1])
+    who = f"{tool.tool} {show(version)}"
+    if len(known) > 1:
+        who += f" ({view.show(Path(oldest_exe))}, the oldest install)"
+    return True, *_gate_on(tool, version, who, notes)
+
+
+def _gate_on(
+    tool: ToolSettings, version: Version, who: str, notes: list[AdviceItem]
+) -> tuple[frozenset[str], list[AdviceItem]]:
     if tool.tool_minimum and version < tool.tool_minimum:
-        return True, frozenset({SKIP_TOOL}), [AdviceItem(
+        notes.append(AdviceItem(
             f"Upgrade {tool.tool} to {show(tool.tool_minimum)} to enable its settings",
-            f"{tool.tool} {show(version)} is installed. honeyjar writes the global config file "
-            f"that {tool.tool} {show(tool.tool_minimum)} and later read. With your version, "
+            f"{who} is installed. honeyjar writes the global config file that {tool.tool} "
+            f"{show(tool.tool_minimum)} and later read. With your version, "
             "`pnpm config set minimumReleaseAge 10080 --location=user` lets pnpm write the "
             "setting where it reads it, if your version supports it.",
-        )]  # fmt: skip
+        ))  # fmt: skip
+        return frozenset({SKIP_TOOL}), notes
     skip: set[str] = set()
-    notes: list[AdviceItem] = []
     for key, minimum in tool.minimums.items():
         if version < minimum:
             skip.add(key)
             notes.append(AdviceItem(
                 f"Upgrade {tool.tool} to {show(minimum)} to enable {key}",
-                f"{tool.tool} {show(version)} is installed; {key} needs {show(minimum)} or later, "
-                "so honeyjar left it out.",
+                f"{who} is installed; {key} needs {show(minimum)} or later, so honeyjar left "
+                "it out. The other settings still apply.",
             ))  # fmt: skip
-    return True, frozenset(skip), notes
+    return frozenset(skip), notes
 
 
 def _constant(data: bytes) -> ContentEdit:
@@ -227,6 +259,7 @@ def build_plan(
     advice: list[AdviceItem] = []
 
     def add(kind: Kind, path: Path, change: str, reason: str, **extra: object) -> None:
+        extra.setdefault("key", f"{_PREFIX[kind]}:{view.show(path)}")
         actions.append(Action(len(actions) + 1, kind, path, change, reason, **extra))  # type: ignore[arg-type]
 
     # Permissions: credential folders, then files with findings.
@@ -263,7 +296,7 @@ def build_plan(
     # Package-manager settings: edit existing user configs; create one for tools
     # that are installed but have none. Tools that are not installed are skipped.
     for tool in TOOLS:
-        installed, skip, notes = _version_gate(tool)
+        installed, skip, notes = _version_gate(tool, view)
         advice += notes
         if SKIP_TOOL in skip:
             continue
@@ -292,7 +325,7 @@ def build_plan(
                 add(Kind.SETTINGS, path, "set " + ", ".join(changes),
                     f"{tool.tool}: {tool.reason}", edit=_settings_edit(tool.edit, skip),
                     planned_hash=hasher(data), note=tool.note,
-                    opt_in_only=tool.opt_in_only)  # fmt: skip
+                    opt_in_only=tool.opt_in_only, key=f"{tool.tool}-config")  # fmt: skip
             break
         else:
             if installed:
@@ -304,7 +337,8 @@ def build_plan(
                 add(Kind.SETTINGS, path, f"creates file with {listed}",
                     f"{tool.tool} is installed but has no user config: {tool.reason}",
                     edit=_constant(content.encode("utf-8")), creates=True, note=tool.note,
-                    done=f"created with {listed}", opt_in_only=tool.opt_in_only)  # fmt: skip
+                    done=f"created with {listed}", opt_in_only=tool.opt_in_only,
+                    key=f"{tool.tool}-config")  # fmt: skip
 
     # Shell history: lines that contain detected secrets.
     history_files = sorted({f.path for f in result.findings if f.source == "history"})
@@ -341,7 +375,7 @@ def _advice(result: ScanResult, ctx: ScanContext, has_history: bool) -> list[Adv
             "Building a source distribution runs its code. `only-binary = :all:` in pip.conf "
             "refuses source builds, but packages without wheels will then fail to install.",
         ))  # fmt: skip
-    if os.path.lexists(ctx.home / TOOLS[5].paths[0]) or find_tool("uv"):
+    if os.path.lexists(ctx.home / TOOLS[5].paths[0]) or find_tools("uv"):
         items.append(AdviceItem(
             "uv cooldown per project",
             'Add `exclude-newer = "1 week"` under [tool.uv] in a project\'s pyproject.toml '
@@ -362,28 +396,46 @@ def _advice(result: ScanResult, ctx: ScanContext, has_history: bool) -> list[Adv
     return items
 
 
-def select(actions: Sequence[Action], only: str | None) -> list[Action]:
-    """Actions chosen by ``--only`` (``1,3,5-7``).
+_NUMBERS = re.compile(r"^(\d+)(?:-(\d+))?$")
 
-    Without ``--only``, every action except opt-in-only ones.
+
+def select(actions: Sequence[Action], only: str | None) -> list[Action]:
+    """Actions chosen by ``--only``: IDs (``npm-config``), numbers or ranges (``1,3-5``).
+
+    Without ``--only``, every action except opt-in ones. Opt-in actions are
+    selected only by ID: a number naming one is an error, and ranges skip them.
     """
     if only is None:
         return [a for a in actions if not a.opt_in_only]
+    by_number = {a.id: a for a in actions}
+    by_key = {a.key: a for a in actions}
     wanted: set[int] = set()
-    for part in only.split(","):
-        part = part.strip()
+    unknown: list[str] = []
+    for part in (p.strip() for p in only.split(",")):
         if not part:
             continue
-        low, sep, high = part.partition("-")
-        try:
-            start, end = int(low), int(high) if sep else int(low)
-        except ValueError:
-            raise ValueError(f"not an action number or range: {part!r}") from None
-        wanted.update(range(start, end + 1))
-    known = {a.id for a in actions}
-    unknown = sorted(wanted - known)
+        numbers = _NUMBERS.match(part)
+        if numbers is None:
+            if part in by_key:
+                wanted.add(by_key[part].id)
+            else:
+                unknown.append(part)
+            continue
+        start = int(numbers.group(1))
+        end = int(numbers.group(2) or start)
+        for number in range(start, end + 1):
+            action = by_number.get(number)
+            if action is None:
+                unknown.append(str(number))
+            elif not action.opt_in_only:
+                wanted.add(number)
+            elif start == end:
+                raise ValueError(
+                    f"#{number} is the opt-in action {action.key}; "
+                    f"select it by ID: --only {action.key}"
+                )
     if unknown:
-        raise ValueError(f"no such action: {', '.join(map(str, unknown))}")
+        raise ValueError(f"no such action: {', '.join(unknown)}")
     return [a for a in actions if a.id in wanted]
 
 

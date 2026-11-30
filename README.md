@@ -5,6 +5,11 @@ the places supply-chain malware looks for them, helps you lock them down, and
 plants decoys that warn you when something goes looking.
 
 > **Status:** early development. `scan`, `report` and `harden` work; `tripwire` is a stub.
+>
+> **Supported platforms:** macOS and Linux. CI tests both (macos-latest and
+> ubuntu-latest). Windows is not supported: honeyjar relies on POSIX file
+> permissions, and its OS keychain backends are the macOS Keychain and the
+> Linux Secret Service.
 
 ## What it will do
 
@@ -266,9 +271,11 @@ report. It was rendered with headless Chrome at 1200×1400.
 
 `honeyjar harden` turns findings into a numbered plan. On its own it is a dry
 run and changes nothing. With `--apply` it asks before each action:
-`[y]es/[n]o/[a]ll/[q]uit`. `--only 1,3-5` picks actions; the rest are shown
-as `skipped (not selected)`. Opt-in actions run only when you name them with
-`--only`. Each run can be reverted with `honeyjar undo`.
+`[y]es/[n]o/[a]ll/[q]uit`. Every action has a stable ID (`perm:~/.ssh`,
+`npm-config`, `history:~/.zsh_history`), and `--only` picks actions by ID or
+number; the rest are shown as `skipped (not selected)`. Opt-in actions run
+only when you name them by ID, e.g. `--only uv-config`. Each run can be
+reverted with `honeyjar undo`.
 
 It fixes three things:
 
@@ -278,9 +285,9 @@ It fixes three things:
   cooldown for npm, pnpm, Yarn, Bun, pip and uv. Existing user configs are
   edited; for a tool that is installed but has no user config, honeyjar
   creates one (`honeyjar undo` deletes it).
-  - honeyjar checks installed versions (never Yarn's) and leaves out settings a
-    version does not support, with advice such as "Upgrade pip to 26.1.0 to
-    enable uploaded-prior-to".
+  - honeyjar checks the version of every install it finds (never Yarn's) and
+    leaves out settings the oldest one does not support, with advice such as
+    "Upgrade pip to 26.1.0 to enable uploaded-prior-to".
   - The user-level uv cooldown is **opt-in**: it applies to every uv project
     and can make locked projects unresolvable. honeyjar recommends a
     per-project `[tool.uv] exclude-newer` instead.
@@ -313,73 +320,71 @@ honeyjar harden --home fake_home
 ```text
 Hardening plan for fake_home
 Plan
- #   Action        File                 Change                Why                  Reversible       Status
+#   ID                  File                Change              Why                 Reversible       Status
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- 1   permissions   ~/.aws               chmod 700             credential folder    yes              selected
-                                        (currently 755)       is readable or
-                                                              writable by other
-                                                              users
- 2   permissions   ~/.netrc             chmod 600             credential file is   yes              selected
-                                        (currently 644)       readable or
-                                                              writable by other
-                                                              users
- 3   settings      ~/.npmrc             set                   npm: block install   yes, backed up   selected
-                                        ignore-scripts=true   scripts and
-                                        , min-release-age=7   versions newer
-                                                              than 7 days
-                                                              (min-release-age
-                                                              needs npm 11.10+)
- 4   settings      ~/.config/pnpm/con   set                   pnpm: hold back      yes, backed up   selected
-                   fig.yaml             minimumReleaseAge:    versions newer
-                                        10080,                than 7 days and
-                                        dangerouslyAllowAll   keep dependency
-                                        Builds: false         builds opt-in
- 5   settings      ~/.yarnrc.yml        set                   yarn: keep           yes, backed up   selected
-                                        npmMinimalAgeGate:    dependency scripts
-                                        "1w"                  off and hold back
-                                                              versions newer
-                                                              than 1 week
-                                                              (npmMinimalAgeGate
-                                                              needs Yarn 4.10+;
-                                                              older Yarn rejects
-                                                              unknown settings)
- 6   settings      ~/.bunfig.toml       set [install]         bun: hold back       yes, backed up   selected
-                                        minimumReleaseAge =   versions newer
-                                        604800                than 7 days
-                                                              (dependency
-                                                              scripts are
-                                                              already opt-in)
- 7   settings      ~/.config/pip/pip.   set [global]          pip: hold back       yes, backed up   selected
-                   conf                 uploaded-prior-to =   uploads newer than
-                                        P7D                   7 days (relative
-                                                              values need pip
-                                                              26.1+)
- 8   settings      ~/.config/uv/uv.to   set exclude-newer =   uv: hold back        yes, backed up   opt-in: add with
-                   ml                   "1 week"              uploads newer than                    --only 8
-                                                              1 week in EVERY uv
-                                                              project on this
-                                                              machine (relative
-                                                              values need uv
-                                                              0.9.17+); opt-in
-                                                              only
- 9   history       ~/.bash_history      remove 2 lines (2,    shell history        yes, backed up   selected
-                                        3)                    keeps secrets
-                                                              typed on the
-                                                              command line
-10   history       ~/.zsh_history       remove 2 lines (2,    shell history        yes, backed up   selected
-                                        3)                    keeps secrets
-                                                              typed on the
-                                                              command line
+1   perm:~/.aws         ~/.aws              chmod 700           credential folder   yes              selected
+                                            (currently 755)     is readable or
+                                                                writable by other
+                                                                users
+2   perm:~/.netrc       ~/.netrc            chmod 600           credential file     yes              selected
+                                            (currently 644)     is readable or
+                                                                writable by other
+                                                                users
+3   npm-config          ~/.npmrc            set                 npm: block          yes, backed up   selected
+                                            ignore-scripts=tr   install scripts
+                                            ue                  and versions
+                                                                newer than 7 days
+                                                                (min-release-age
+                                                                needs npm 11.10+)
+4   pnpm-config         ~/.config/pnpm/co   set                 pnpm: hold back     yes, backed up   selected
+                        nfig.yaml           minimumReleaseAge   versions newer
+                                            : 10080,            than 7 days and
+                                            dangerouslyAllowA   keep dependency
+                                            llBuilds: false     builds opt-in
+5   yarn-config         ~/.yarnrc.yml       set                 yarn: keep          yes, backed up   selected
+                                            npmMinimalAgeGate   dependency
+                                            : "1w"              scripts off and
+                                                                hold back
+                                                                versions newer
+                                                                than 1 week
+                                                                (npmMinimalAgeGat
+                                                                e needs Yarn
+                                                                4.10+; older Yarn
+                                                                rejects unknown
+                                                                settings)
+6   bun-config          ~/.bunfig.toml      set [install]       bun: hold back      yes, backed up   selected
+                                            minimumReleaseAge   versions newer
+                                            = 604800            than 7 days
+                                                                (dependency
+                                                                scripts are
+                                                                already opt-in)
+7   uv-config           ~/.config/uv/uv.t   set exclude-newer   uv: hold back       yes, backed up   opt-in: add with
+                        oml                 = "1 week"          uploads newer                        --only uv-config
+                                                                than 1 week in
+                                                                EVERY uv project
+                                                                on this machine
+                                                                (relative values
+                                                                need uv 0.9.17+);
+                                                                opt-in only
+8   history:~/.bash_h   ~/.bash_history     remove 2 lines      shell history       yes, backed up   selected
+    istory                                  (2, 3)              keeps secrets
+                                                                typed on the
+                                                                command line
+9   history:~/.zsh_hi   ~/.zsh_history      remove 2 lines      shell history       yes, backed up   selected
+    story                                   (2, 3)              keeps secrets
+                                                                typed on the
+                                                                command line
 
 Trade-offs and how to opt back in
-  #3 npm. Trade-off: packages with a build step (native modules, node-gyp) will not build, and new releases, including urgent fixes, arrive 7 days late. Opt back in: one install: `npm install --ignore-scripts=false`; one package: `npm rebuild <pkg> --ignore-scripts=false`; one project: `ignore-scripts=false` in its .npmrc; skip the cooldown for some packages (npm 12+): `min-release-age-exclude[]=<pkg or glob>`.
-  #4 pnpm. Trade-off: dependencies with build scripts fail the install until approved, and new releases arrive 7 days late. Opt back in: `pnpm approve-builds <pkg>`, or `allowBuilds: {<pkg>: true}` in pnpm-workspace.yaml (pnpm 11; pnpm 10 used `onlyBuiltDependencies`); skip the cooldown: `minimumReleaseAgeExclude: [<pkg>]`.
-  #5 yarn. Trade-off: dependencies with postinstall scripts are not built, and new releases arrive a week late. Opt back in: `"dependenciesMeta": {"<pkg>": {"built": true}}` in the root package.json; exempt from the age gate: `npmPreapprovedPackages: [<pkg or glob>]` in the project's .yarnrc.yml.
-  #6 bun. Trade-off: new releases, including urgent fixes, arrive 7 days late. Opt back in: builds: `bun pm trust <pkg>` or `"trustedDependencies": [...]` in package.json (it replaces Bun's built-in list); cooldown: `minimumReleaseAgeExcludes = ["<pkg>"]` under [install], or `bun install --minimum-release-age-excludes <pkg>` for one install.
-  #7 pip. Trade-off: new releases, including urgent fixes, are invisible for 7 days; pip has no per-package exemption. Opt back in: one command: `pip install --uploaded-prior-to <ISO date> <pkg>` (the command line overrides pip.conf), or `pip install --isolated ...`, which ignores all user configuration including index settings.
-  #8 uv. Trade-off: a user-level cutoff applies to every uv project: a project whose uv.lock includes packages newer than the cutoff can fail to resolve (uv reports a global exclude-newer cutoff). Prefer a per-project cooldown (see advice). Opt back in: exempt one project: `exclude-newer = false` in its [tool.uv]; one command: `--exclude-newer false`; exempt packages: `exclude-newer-package = { <pkg> = false }`.
+  npm-config: Trade-off: packages with a build step (native modules, node-gyp) will not build, and new releases, including urgent fixes, arrive 7 days late. Opt back in: one install: `npm install --ignore-scripts=false`; one package: `npm rebuild <pkg> --ignore-scripts=false`; one project: `ignore-scripts=false` in its .npmrc; skip the cooldown for some packages (npm 12+): `min-release-age-exclude[]=<pkg or glob>`.
+  pnpm-config: Trade-off: dependencies with build scripts fail the install until approved, and new releases arrive 7 days late. Opt back in: `pnpm approve-builds <pkg>`, or `allowBuilds: {<pkg>: true}` in pnpm-workspace.yaml (pnpm 11; pnpm 10 used `onlyBuiltDependencies`); skip the cooldown: `minimumReleaseAgeExclude: [<pkg>]`.
+  yarn-config: Trade-off: dependencies with postinstall scripts are not built, and new releases arrive a week late. Opt back in: `"dependenciesMeta": {"<pkg>": {"built": true}}` in the root package.json; exempt from the age gate: `npmPreapprovedPackages: [<pkg or glob>]` in the project's .yarnrc.yml.
+  bun-config: Trade-off: new releases, including urgent fixes, arrive 7 days late. Opt back in: builds: `bun pm trust <pkg>` or `"trustedDependencies": [...]` in package.json (it replaces Bun's built-in list); cooldown: `minimumReleaseAgeExcludes = ["<pkg>"]` under [install], or `bun install --minimum-release-age-excludes <pkg>` for one install.
+  uv-config: Trade-off: a user-level cutoff applies to every uv project: a project whose uv.lock includes packages newer than the cutoff can fail to resolve (uv reports a global exclude-newer cutoff). Prefer a per-project cooldown (see advice). Opt back in: exempt one project: `exclude-newer = false` in its [tool.uv]; one command: `--exclude-newer false`; exempt packages: `exclude-newer-package = { <pkg> = false }`.
 
 Advice (not automated)
+  npm version unknown: `/usr/local/bin/npm --version` did not report a version, so honeyjar skipped the npm settings that need a minimum version. Check the version yourself.
+  Upgrade pip to 26.1.0 to enable uploaded-prior-to: pip 21.2.4 is installed; uploaded-prior-to needs 26.1.0 or later, so honeyjar left it out. The other settings still apply.
   Shell history: Keep secrets out of history: in zsh add `setopt HIST_IGNORE_SPACE` to ~/.zshrc, in bash add `HISTCONTROL=ignorespace` to ~/.bashrc, then start a command with a space to keep it out. Close other open shells after cleaning: a running shell can write its in-memory history back to the file.
   pip builds: Building a source distribution runs its code. `only-binary = :all:` in pip.conf refuses source builds, but packages without wheels will then fail to install.
   uv cooldown per project: Add `exclude-newer = "1 week"` under [tool.uv] in a project's pyproject.toml instead of a user-level setting. uv records the computed cutoff in that project's uv.lock and moves it only on `uv lock --upgrade` or `--refresh`, so other projects and existing lockfiles are unaffected.
@@ -410,7 +415,7 @@ Advice (not automated)
   generic secret (1): Move it into a secret manager or the OS keychain and reference it from the environment.
   oauth client secret (1): This is paired with the gcloud refresh token; revoking application default credentials removes both.
 
-Dry run: nothing was changed. Apply with `honeyjar harden --apply` (add `--only 1,3-5` to choose actions).
+Dry run: nothing was changed. Apply with `honeyjar harden --apply` (choose actions with `--only` and their IDs or numbers, e.g. `--only npm-config,perm:~/.ssh`).
 ```
 
 ## Troubleshooting

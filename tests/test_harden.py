@@ -22,7 +22,9 @@ from honeyjar.cli import app
 from honeyjar.detectors.base import ScanContext
 from honeyjar.files import atomic_write
 from honeyjar.harden import Kind, apply_actions, build_plan, history_lines, select, undo_run
+from honeyjar.harden_cli import confirm
 from honeyjar.keys import load_or_create_key
+from honeyjar.models import PathView
 from honeyjar.scanner import run_scan
 from tests.conftest import PlantedIdentifier, PlantedSecret
 from tests.helpers import column_cells
@@ -149,7 +151,15 @@ def test_findings_outside_home_are_advice(home: Path, tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("only", "ids"),
-    [(None, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11]), ("1,3", [1, 3]), ("2-4, 9", [2, 3, 4, 9])],
+    [
+        (None, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11]),
+        ("1,3", [1, 3]),
+        ("2-4, 11", [2, 3, 4, 11]),
+        ("npm-config, perm:~/.aws", [1, 4]),
+        ("uv-config", [9]),
+        ("1-11", [1, 2, 3, 4, 5, 6, 7, 8, 10, 11]),  # ranges never include opt-in actions
+        ("history:~/.zsh_history,3", [3, 11]),
+    ],
 )
 def test_select(home: Path, only: str | None, ids: list[int]) -> None:
     _, _, plan = _plan(home)
@@ -157,7 +167,12 @@ def test_select(home: Path, only: str | None, ids: list[int]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("only", "message"), [("0,99", "no such action: 0, 99"), ("x", "not an action")]
+    ("only", "message"),
+    [
+        ("0,99", "no such action: 0, 99"),
+        ("x", "no such action: x"),
+        ("9", "#9 is the opt-in action uv-config; select it by ID: --only uv-config"),
+    ],
 )
 def test_select_errors(home: Path, only: str, message: str) -> None:
     _, _, plan = _plan(home)
@@ -202,7 +217,8 @@ def test_settings_actions_explain_trade_offs_and_opt_ins(home: Path) -> None:
     for action in plan.actions:
         if action.kind is Kind.SETTINGS:
             assert action.note is not None
-            assert action.note.startswith(action.reason.split(":")[0] + ". Trade-off: ")
+            assert action.note.startswith("Trade-off: ")
+            assert action.key == action.reason.split(":")[0] + "-config"
             assert "Opt back in: " in action.note
         else:
             assert action.note is None
@@ -217,9 +233,11 @@ def test_settings_actions_explain_trade_offs_and_opt_ins(home: Path) -> None:
         (8, "pip", "--uploaded-prior-to <ISO date>"),
         (9, "uv", "--exclude-newer false"),
     ]:
-        line = next(ln for ln in notes.splitlines() if ln.strip().startswith(f"#{action_id} "))
-        assert line.strip().startswith(f"#{action_id} {tool}. Trade-off:")
-        assert expected in notes.split(f"#{action_id} ", 1)[1]
+        key = f"{tool}-config"
+        line = next(ln for ln in notes.splitlines() if ln.strip().startswith(f"{key}: "))
+        assert line.strip().startswith(f"{key}: Trade-off:")
+        assert expected in notes.split(f"{key}: ", 1)[1]
+        assert action_id
 
 
 def test_dry_run_with_only_still_changes_nothing(home: Path) -> None:
@@ -332,7 +350,10 @@ def test_no_keychain_refuses_content_changes(home: Path, monkeypatch: pytest.Mon
     npmrc = (home / ".npmrc").read_bytes()
     result = _cli("harden", "--home", str(home), "--apply", answers="a\n")
     assert "No OS keychain is available" in result.output
-    assert "Skipping #4, #5, #6, #7, #8, #10, #11." in _plain(result)
+    assert (
+        "Skipping npm-config, pnpm-config, yarn-config, bun-config, pip-config, "
+        "history:~/.bash_history, history:~/.zsh_history."
+    ) in _plain(result)
     assert "Applied 3 of 3 actions" in _plain(result)
     assert (home / ".npmrc").read_bytes() == npmrc
     assert (home / ".netrc").stat().st_mode & 0o777 == 0o600
@@ -517,11 +538,11 @@ def test_plan_never_truncates_paths(fake_home: Path) -> None:
 def test_apply_and_undo_wording(home: Path) -> None:
     applied = _plain(_cli("harden", "--home", str(home), "--apply", answers="a\n"))
     for line in (
-        "applied #1: ~/.aws chmod 700 (was 755)",
-        "applied #2: ~/.netrc chmod 600 (was 644)",
-        "applied #3: ~/projects/webapp/.env chmod 600 (was 640)",
-        "applied #4: ~/.npmrc set ignore-scripts=true, min-release-age=7",
-        "applied #11: ~/.zsh_history removed 2 lines (2, 3)",
+        "applied perm:~/.aws: chmod 700 (was 755)",
+        "applied perm:~/.netrc: chmod 600 (was 644)",
+        "applied perm:~/projects/webapp/.env: chmod 600 (was 640)",
+        "applied npm-config (~/.npmrc): set ignore-scripts=true, min-release-age=7",
+        "applied history:~/.zsh_history: removed 2 lines (2, 3)",
     ):
         assert line in applied, line
     assert "(now" not in applied
@@ -552,7 +573,7 @@ def test_only_marks_unselected_actions(home: Path) -> None:
     assert statuses[0] == "selected"
     assert statuses[3] == "selected"
     assert statuses[1] == "skipped (not selected)"
-    assert statuses[8] == "opt-in: add with --only 9"
+    assert statuses[8] == "opt-in: add with --only uv-config"
     assert statuses.count("selected") == 2
     assert statuses.count("skipped (not selected)") == len(statuses) - 3
 
@@ -566,15 +587,20 @@ def test_no_status_column_when_everything_is_selected(home: Path) -> None:
 
 def test_user_level_uv_cooldown_is_opt_in(home: Path) -> None:
     text = _plain(_cli("harden", "--home", str(home)))
-    assert column_cells(text, "Status", None, "#")[8] == "opt-in: add with --only 9"
+    assert column_cells(text, "Status", None, "#")[8] == "opt-in: add with --only uv-config"
     notes = text.split("Trade-offs and how to opt back in", 1)[1]
     assert "applies to every uv project" in notes
     assert "Prefer a per-project cooldown" in notes
     assert 'Add `exclude-newer = "1 week"` under [tool.uv]' in text
     _cli("harden", "--home", str(home), "--apply", answers="a\n")
     assert "exclude-newer" not in (home / ".config/uv/uv.toml").read_text()
-    applied = _plain(_cli("harden", "--home", str(home), "--apply", "--only", "1", answers="y\n"))
-    assert 'applied #1: ~/.config/uv/uv.toml set exclude-newer = "1 week"' in applied
+    by_number = _plain(_cli("harden", "--home", str(home), "--apply", "--only", "1"))
+    assert "select it by ID: --only uv-config" in by_number
+    assert "exclude-newer" not in (home / ".config/uv/uv.toml").read_text()
+    applied = _plain(
+        _cli("harden", "--home", str(home), "--apply", "--only", "uv-config", answers="y\n")
+    )
+    assert 'applied uv-config (~/.config/uv/uv.toml): set exclude-newer = "1 week"' in applied
 
 
 def test_settings_only_changes_explain_the_unchanged_score(home: Path) -> None:
@@ -590,3 +616,48 @@ def test_permission_fixes_show_the_score_change(home: Path) -> None:
     # shown even though the rounded score may not move.
     assert re.search(r"Score 12 → \d+ \((\+\d+|±0)\)\.", text)
     assert "Findings unchanged" not in text
+
+
+def test_actions_have_stable_ids(home: Path) -> None:
+    _, _, plan = _plan(home)
+    assert [a.key for a in plan.actions] == [
+        "perm:~/.aws",
+        "perm:~/.netrc",
+        "perm:~/projects/webapp/.env",
+        "npm-config",
+        "pnpm-config",
+        "yarn-config",
+        "bun-config",
+        "pip-config",
+        "uv-config",
+        "history:~/.bash_history",
+        "history:~/.zsh_history",
+    ]
+    text = _plain(_cli("harden", "--home", str(home)))
+    assert column_cells(text, "ID", "File", "#")[3] == "npm-config"
+
+
+def test_prompts_name_each_action_by_id(home: Path) -> None:
+    _, _, plan = _plan(home)
+    view = PathView(home, None)
+    prompts: list[str] = []
+
+    def ask(question: str) -> str:
+        prompts.append(question)
+        return "n"
+
+    confirm(plan.actions[:4], view, ask)
+    assert prompts[0].startswith("Apply perm:~/.aws (#1): chmod 700 (currently 755)?")
+    assert prompts[3].startswith("Apply npm-config (~/.npmrc) (#4): set ignore-scripts=true")
+
+
+def test_ids_survive_renumbering(home: Path) -> None:
+    """Fixing one permission shifts the numbers but not the IDs."""
+    _cli("harden", "--home", str(home), "--apply", "--only", "perm:~/.aws", answers="y\n")
+    _, _, plan = _plan(home)
+    assert plan.actions[0].key == "perm:~/.netrc"
+    applied = _plain(
+        _cli("harden", "--home", str(home), "--apply", "--only", "npm-config", answers="y\n")
+    )
+    assert "applied npm-config (~/.npmrc)" in applied
+    assert "exclude-newer" not in (home / ".config/uv/uv.toml").read_text()

@@ -67,7 +67,7 @@ class ToolSettings:
 
     @property
     def note(self) -> str:
-        return f"{self.tool}. Trade-off: {self.trade_off}. Opt back in: {self.opt_in}."
+        return f"Trade-off: {self.trade_off}. Opt back in: {self.opt_in}."
 
 
 # --- INI (line based) --------------------------------------------------------

@@ -33,6 +33,13 @@ repos:
         language: system
         types: [python]
         pass_filenames: false
+      # CI also type-checks on Linux, where platform checks narrow differently.
+      - id: mypy-linux
+        name: mypy (Linux)
+        entry: uv run mypy --platform linux
+        language: system
+        types: [python]
+        pass_filenames: false
       - id: pytest
         name: pytest
         entry: uv run pytest -q
