@@ -7,17 +7,33 @@ is an action in a backup run, files that already exist are backed up
 
 from __future__ import annotations
 
+import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
+from typing import Protocol
 
 from honeyjar.backup import BackupError, Backups, Run, backup_dir
 from honeyjar.detectors.base import ScanContext
 from honeyjar.files import atomic_write
 from honeyjar.harden import Action, Kind, apply_actions, mark_restored, undo_entry
 from honeyjar.redact import fingerprint
+from honeyjar.tripwire.alerts import AccessEvent, Alert, Notifier, notify, record
 from honeyjar.tripwire.decoys import PlannedDecoy, strip_aws_profile, strip_npm_scope
 from honeyjar.tripwire.registry import Decoy, Registry, now_text
+from honeyjar.tripwire.sources import AtimeSource, InotifySource
+
+
+class Source(Protocol):
+    backend: str
+    overflowed: bool
+
+    def watch(self, decoys: dict[str, Path]) -> list[str]: ...
+    def read(self, timeout: float) -> list[AccessEvent]: ...
+    def close(self) -> None: ...
+
 
 # --- planting ----------------------------------------------------------------------------
 
@@ -68,6 +84,7 @@ def plant(
             planted_at=now_text(now), run_id=run.id, entry=entry, detail=decoy.detail,
         )  # fmt: skip
         if decoy.whole_file:
+            record_.armed_atime_ns = AtimeSource.arm(decoy.path)
             info = decoy.path.stat(follow_symlinks=False)
             record_.size, record_.mtime_ns = info.st_size, info.st_mtime_ns
         registry.decoys.append(record_)
@@ -131,3 +148,79 @@ def _remove_one(ctx: ScanContext, decoy: Decoy, backups: Backups, *, force: bool
         atomic_write(path, stripped.encode("utf-8"))
     mark_restored(run, entry)
     return None
+
+
+# --- alerts ----------------------------------------------------------------------------
+
+
+def handle(
+    home: Path,
+    registry: Registry,
+    event: AccessEvent,
+    *,
+    notifier: Notifier | None = notify,
+    include_benign: bool = False,
+    test: bool = False,
+) -> Alert | None:
+    """Log and notify one event, unless its decoy is gone or being removed."""
+    decoy = registry.get(event.decoy_id)
+    if decoy is None or decoy.state != "active":
+        return None
+    return record(home, event, test=test, include_benign=include_benign, notifier=notifier)
+
+
+def check(
+    home: Path, *, notifier: Notifier | None = notify, include_benign: bool = False
+) -> list[Alert]:
+    """Compare access times with the registry, log reads since the last check, re-arm."""
+    registry = Registry.load(home)
+    events = AtimeSource().check(registry.active(), home)
+    registry.save()
+    alerts = [handle(home, registry, e, notifier=notifier, include_benign=include_benign)
+              for e in events]  # fmt: skip
+    return [a for a in alerts if a is not None]
+
+
+def watched_paths(registry: Registry, home: Path) -> dict[str, Path]:
+    return {d.id: d.file(home) for d in registry.active() if d.watched}
+
+
+def watch(
+    home: Path,
+    source: Source,
+    *,
+    stop: Callable[[], bool],
+    on_alert: Callable[[Alert], None] = lambda _alert: None,
+    on_problem: Callable[[str], None] = lambda _problem: None,
+    notifier: Notifier | None = notify,
+    include_benign: bool = False,
+    refresh: float = 5.0,
+) -> None:
+    """Report reads of watched decoys until ``stop()``; picks up planted and removed decoys."""
+    registry = Registry.load(home)
+    for problem in source.watch(watched_paths(registry, home)):
+        on_problem(problem)
+    last = time.monotonic()
+    while not stop():
+        events = source.read(timeout=1.0)
+        if events or time.monotonic() - last > refresh:
+            registry = Registry.load(home)
+            for problem in source.watch(watched_paths(registry, home)):
+                on_problem(problem)
+            last = time.monotonic()
+        if source.overflowed:
+            on_problem("the kernel event queue overflowed; some reads may have been missed")
+            source.overflowed = False
+        for event in events:
+            alert = handle(home, registry, event, notifier=notifier, include_benign=include_benign)
+            if alert is not None:
+                on_alert(alert)
+
+
+def inotify_or_none(platform: str | None = None) -> InotifySource | None:
+    if (platform or sys.platform) != "linux":
+        return None
+    try:
+        return InotifySource()
+    except OSError:
+        return None

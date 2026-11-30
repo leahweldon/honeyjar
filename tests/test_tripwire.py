@@ -8,6 +8,11 @@ import io
 import json
 import os
 import re
+import struct
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,7 +25,7 @@ from honeyjar.backup import Backups, list_runs
 from honeyjar.cli import app
 from honeyjar.detectors.base import ScanContext
 from honeyjar.scanner import run_scan
-from honeyjar.tripwire import alerts, core, tokens
+from honeyjar.tripwire import alerts, core, sources, tokens
 from honeyjar.tripwire.alerts import AccessEvent, AlertLog, ProcessInfo
 from honeyjar.tripwire.decoys import (
     KINDS,
@@ -30,6 +35,7 @@ from honeyjar.tripwire.decoys import (
     strip_npm_scope,
 )
 from honeyjar.tripwire.registry import REGISTRY, Registry
+from honeyjar.tripwire.sources import FakeSource
 from honeyjar.vault import Vault
 
 runner = CliRunner()
@@ -345,6 +351,20 @@ def test_migrate_npm_leaves_the_decoy_token(home: Path) -> None:
         == ["npm"]  # fmt: skip
 
 
+def _atime_works(tmp_path: Path) -> bool:
+    return sources.atime_works(tmp_path)
+
+
+def test_scan_leaves_decoy_access_times_alone(home: Path, tmp_path: Path) -> None:
+    if not _atime_works(tmp_path):
+        pytest.skip("reads do not update access times on this file system")
+    _plant(home)
+    assert core.check(home, notifier=None) == []  # arms every decoy
+    _cli("scan", "--home", str(home))
+    _cli("harden", "--home", str(home))
+    assert core.check(home, notifier=None) == []
+
+
 # --- alerts ---
 
 
@@ -352,19 +372,36 @@ def _event(decoy_id: str, kind: str = "open", process: ProcessInfo | None = None
     return AccessEvent(decoy_id, kind, datetime(2026, 11, 30, 12, 0, tzinfo=UTC), "fake", process)
 
 
-def test_record_logs_and_notifies(home: Path, notifications: list[list[str]]) -> None:
+def _watch(home: Path, events: list[AccessEvent], **kwargs: object) -> list[str]:
+    source = FakeSource(events)
+    calls = iter([False, True])
+    shown: list[str] = []
+    core.watch(home, source, stop=lambda: next(calls), on_alert=lambda a: shown.append(a.decoy),
+               **kwargs)  # type: ignore[arg-type]  # fmt: skip
+    assert set(source.watched) == {d.id for d in _registry(home).active() if d.watched}
+    return shown
+
+
+def test_watch_alerts_and_logs(home: Path, notifications: list[list[str]]) -> None:
+    _plant(home)
+    token = "token-file:~/.config/release-bot/token"
     worm = ProcessInfo(4242, "node", "/usr/local/bin/node")
-    alert = alerts.record(home, _event("token-file:x", process=worm))
-    assert AlertLog(home).read() == [alert]
+    assert _watch(home, [_event(token, process=worm), _event("unknown")]) == [token]
+    [alert] = AlertLog(home).read()
     assert alert.process == {"name": "node", "pid": 4242, "exe": "/usr/local/bin/node"}
-    assert (home / alerts.ALERT_LOG).stat().st_mode & 0o777 == 0o600
-    assert "token-file:x was read by node (pid 4242)" in " ".join(notifications[0])
+    assert not alert.test
+    log = home / alerts.ALERT_LOG
+    assert log.stat().st_mode & 0o777 == 0o600
+    assert len(notifications) == 1
+    assert "release-bot/token was read by node (pid 4242)" in " ".join(notifications[0])
 
 
 def test_alert_log_is_append_only(home: Path) -> None:
-    alerts.record(home, _event("a"), notifier=None)
+    _plant(home, "--only", "token-file")
+    token = _registry(home).decoys[0].id
+    _watch(home, [_event(token)])
     first = (home / alerts.ALERT_LOG).read_bytes()
-    alerts.record(home, _event("a", "missing"), notifier=None)
+    _watch(home, [_event(token, "missing")])
     second = (home / alerts.ALERT_LOG).read_bytes()
     assert second.startswith(first)
     assert [json.loads(line)["event"] for line in second.splitlines()] == ["open", "missing"]
@@ -373,12 +410,24 @@ def test_alert_log_is_append_only(home: Path) -> None:
 def test_benign_readers_are_logged_but_not_alerted(
     home: Path, notifications: list[list[str]]
 ) -> None:
-    alert = alerts.record(home, _event("a", process=ProcessInfo(99, "mdworker_shared")))
+    _plant(home, "--only", "token-file")
+    token = _registry(home).decoys[0].id
+    spotlight = ProcessInfo(99, "mdworker_shared")
+    assert _watch(home, [_event(token, process=spotlight)]) == [token]
+    [alert] = AlertLog(home).read()
     assert alert.ignored == "benign reader mdworker_shared"
     assert notifications == []
-    loud = alerts.record(home, _event("a", process=ProcessInfo(99, "mdworker_shared")),
-                         include_benign=True)  # fmt: skip
-    assert loud.ignored is None
+    _watch(home, [_event(token, process=spotlight)], include_benign=True)
+    assert AlertLog(home).read()[-1].ignored is None
+
+
+def test_decoys_being_removed_do_not_alert(home: Path) -> None:
+    _plant(home, "--only", "token-file")
+    registry = _registry(home)
+    registry.decoys[0].state = "removing"
+    registry.save()
+    assert _watch(home, [_event(registry.decoys[0].id)]) == []
+    assert AlertLog(home).read() == []
 
 
 def test_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -396,3 +445,137 @@ def test_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("honeyjar.tripwire.alerts.shutil.which", lambda _name: None)
     alerts.notify("title", "message", platform="linux")
     assert len(sent) == 2
+
+
+# --- access-time checks ---
+
+
+@pytest.fixture
+def atime_home(home: Path, tmp_path: Path) -> Path:
+    if not _atime_works(tmp_path):
+        pytest.skip("reads do not update access times on this file system")
+    _plant(home, "--only", "token-file,dotenv")
+    return home
+
+
+def test_check_reports_each_read_once_and_rearms(atime_home: Path) -> None:
+    home = atime_home
+    assert core.check(home, notifier=None) == []
+    env = home / "projects/legacy-billing-api/.env"
+    env.read_bytes()
+    env.read_bytes()
+    [alert] = core.check(home, notifier=None)
+    assert (alert.decoy, alert.event) == ("dotenv:~/projects/legacy-billing-api/.env", "atime")
+    assert core.check(home, notifier=None) == []  # re-armed
+
+
+def test_check_reports_deleted_decoys(atime_home: Path) -> None:
+    (atime_home / ".config/release-bot/token").unlink()
+    [alert] = core.check(atime_home, notifier=None)
+    assert (alert.decoy, alert.event) == ("token-file:~/.config/release-bot/token", "missing")
+
+
+# --- inotify ---
+
+
+def _raw(wd: int, mask: int) -> bytes:
+    return struct.pack("iIII", wd, mask, 0, 0)
+
+
+def test_inotify_events_are_one_per_open() -> None:
+    source = sources.InotifySource.__new__(sources.InotifySource)
+    source._ids, source._paths, source._open = {1: "d"}, {1: Path("/x")}, {1: 0}
+    source.overflowed = False
+    data = b"".join([
+        _raw(1, sources.IN_OPEN), _raw(1, sources.IN_ACCESS), _raw(1, sources.IN_ACCESS),
+        _raw(1, sources.IN_CLOSE_NOWRITE), _raw(1, sources.IN_ACCESS), _raw(7, sources.IN_OPEN),
+        _raw(-1, sources.IN_Q_OVERFLOW), _raw(1, sources.IN_MOVE_SELF),
+        _raw(1, sources.IN_DELETE_SELF), _raw(1, sources.IN_IGNORED),
+    ])  # fmt: skip
+    events = source._parse(data)
+    assert [e.kind for e in events] == ["open", "read", "moved", "missing"]
+    assert source.overflowed
+    assert source._ids == {}
+
+
+def test_find_openers_reads_proc(tmp_path: Path) -> None:
+    target = tmp_path / "decoy"
+    target.write_text("x")
+    proc = tmp_path / "proc"
+    (proc / "4242/fd").mkdir(parents=True)
+    (proc / "4242/fd/3").symlink_to(target)
+    (proc / "4242/comm").write_text("node\n")
+    (proc / "4242/exe").symlink_to("/usr/local/bin/node")
+    (proc / "77/fd").mkdir(parents=True)
+    (proc / "77/fd/1").symlink_to(tmp_path)
+    (proc / "self").mkdir()
+    assert sources.find_openers(target, proc) == [ProcessInfo(4242, "node", "/usr/local/bin/node")]
+    assert sources.find_openers(target, tmp_path / "nothing") == []
+
+
+linux_only = pytest.mark.skipif(sys.platform != "linux", reason="inotify is Linux-only")
+
+
+@pytest.fixture
+def inotify() -> Iterator[sources.InotifySource]:
+    source = sources.InotifySource()
+    yield source
+    source.close()
+
+
+def _drain(source: sources.InotifySource, wait: float = 3.0) -> list[AccessEvent]:
+    """Events until a quiet spell after the first one, or until ``wait`` runs out."""
+    events: list[AccessEvent] = []
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        batch = source.read(timeout=0.3)
+        if batch:
+            events += batch
+        elif events:
+            break
+    return events
+
+
+@linux_only
+def test_inotify_sees_a_read_and_not_honeyjar(home: Path, inotify: sources.InotifySource) -> None:
+    _plant(home)
+    paths = core.watched_paths(_registry(home), home)
+    assert inotify.watch(paths) == []
+    for args in (["scan"], ["harden"], ["report"]):
+        _cli(*args, "--home", str(home))
+    core.check(home, notifier=None)
+    assert _drain(inotify, wait=1.0) == []
+    token = home / ".config/release-bot/token"
+    # A separate reader that keeps the file open briefly, so it can be attributed.
+    reader = subprocess.Popen(  # noqa: S603 - our interpreter, fixed script
+        [sys.executable, "-c", "import sys, time; f = open(sys.argv[1], 'rb'); f.read(1); "
+         "f.read(); time.sleep(1.5)", str(token)],
+    )  # fmt: skip
+    try:
+        events = _drain(inotify)
+    finally:
+        reader.wait()
+    [event] = events
+    assert (event.decoy_id, event.kind) == ("token-file:~/.config/release-bot/token", "open")
+    assert event.process is not None
+    assert event.process.pid == reader.pid
+    assert event.process.exe is not None
+
+
+@linux_only
+def test_inotify_watch_loop_end_to_end(
+    home: Path, inotify: sources.InotifySource, notifications: list[list[str]]
+) -> None:
+    _plant(home, "--only", "dotenv")
+    env = home / "projects/legacy-billing-api/.env"
+    reads = iter([True, False])
+
+    def stop() -> bool:
+        if next(reads, False):
+            env.read_bytes()
+        return len(AlertLog(home).read()) >= 1
+
+    core.watch(home, inotify, stop=stop)
+    [alert] = AlertLog(home).read()
+    assert alert.backend == "inotify"
+    assert len(notifications) == 1
