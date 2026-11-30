@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from enum import StrEnum
@@ -14,19 +15,31 @@ from rich import box
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 from honeyjar import __version__, keychain, snapshots
+from honeyjar.backup import Backups
 from honeyjar.detectors.base import ScanContext
 from honeyjar.diff import SnapshotDiff, compare
 from honeyjar.discovery import DEFAULT_MAX_DEPTH, DiscoveryLimits
-from honeyjar.files import write_private
-from honeyjar.harden_cli import list_and_prune, run_harden, run_undo
+from honeyjar.files import atomic_create, write_private
+from honeyjar.harden_cli import NO_KEYCHAIN as NO_KEYCHAIN_BACKUP
+from honeyjar.harden_cli import confirm, list_and_prune, run_harden, run_undo
 from honeyjar.html_report import render_html
 from honeyjar.keys import FingerprintKeyError, key_path, load_or_create_key
 from honeyjar.models import PathView, Risk, ScanResult, home_label
 from honeyjar.output import render_json, render_table
 from honeyjar.report import LOCATIONS_WARNING, build_report, render_markdown, render_terminal
 from honeyjar.scanner import run_scan, source_titles
+from honeyjar.tripwire import core as tripwire_core
+from honeyjar.tripwire.alerts import AlertLog, notify
+from honeyjar.tripwire.core import plant, remove, to_actions
+from honeyjar.tripwire.decoys import KINDS, plan_decoys, read_canary
+from honeyjar.tripwire.registry import Registry, RegistryError
+from honeyjar.tripwire.sources import atime_works
+from honeyjar.tripwire.ui import SERVICE_NAME, alert_line, systemd_unit
+from honeyjar.tripwire.ui import render_plan as render_tripwire_plan
+from honeyjar.tripwire.ui import render_status as render_tripwire_status
 from honeyjar.vault import Vault, VaultError, check_env, check_name, env_name
 
 app = typer.Typer(
@@ -94,11 +107,6 @@ def main(
     ] = False,
 ) -> None:
     """Find, harden and booby-trap plaintext developer credentials."""
-
-
-def _not_implemented(command: str, home: Path | None) -> None:
-    console.print(f"[bold]honeyjar {command}[/bold] is not implemented yet.")
-    console.print(f"Target home: {escape(display_home(home))}")
 
 
 RootOption = Annotated[
@@ -364,10 +372,245 @@ def exec_command(
     raise typer.Exit(code=completed.returncode)
 
 
-@app.command()
-def tripwire(home: HomeOption = None) -> None:
-    """Plant decoy credentials that raise an alert when read."""
-    _not_implemented("tripwire", home)
+tripwire_app = typer.Typer(
+    help="Plant decoy credentials and raise a local alert when something reads them.",
+    no_args_is_help=True,
+)
+app.add_typer(tripwire_app, name="tripwire")
+
+NotifyOption = Annotated[
+    bool, typer.Option("--no-notify", help="Log alerts without a desktop notification.")
+]
+
+
+def _registry(home: Path) -> Registry:
+    try:
+        return Registry.load(home)
+    except RegistryError as exc:
+        raise _fail(str(exc)) from None
+
+
+def _detection_line(home: Path, platform: str | None = None) -> str:
+    if (platform or sys.platform) == "linux":
+        return ("Detection: run `honeyjar tripwire watch` (inotify, live), or "
+                "`honeyjar tripwire check` to compare access times.")  # fmt: skip
+    works = (
+        ""
+        if atime_works(home)
+        else (
+            " Warning: reading a file does not update its access time on this volume, so "
+            "checks cannot see reads."
+        )
+    )
+    return ("Detection: run `honeyjar tripwire check` to report reads since the last "
+            "check (access times; see docs/tripwire.md for its limits)." + works)  # fmt: skip
+
+
+@tripwire_app.command("plant")
+def tripwire_plant(
+    home: HomeOption = None,
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Plant the decoys, asking before each one.")
+    ] = False,
+    only: Annotated[
+        str | None,
+        typer.Option(
+            "--only", help="Kinds to plant: aws,npm,token-file,dotenv.", show_default=False
+        ),
+    ] = None,
+    canary_aws: Annotated[
+        Path | None,
+        typer.Option(
+            "--canary-aws",
+            help="Plant AWS keys made at canarytokens.org (a credentials file).",
+            exists=True,
+            dir_okay=False,
+            show_default=False,
+        ),
+    ] = None,
+) -> None:
+    """Plan decoy credentials (dry run), or plant them with --apply.
+
+    Decoys look like real tokens but are not: each carries a tag only this
+    machine can verify. Remove them with `honeyjar tripwire remove`.
+    """
+    ctx = _context(home, None, DEFAULT_MAX_DEPTH)
+    view = PathView(ctx.home, ctx.real_home)
+    registry = _registry(ctx.home)
+    canary = None
+    if canary_aws is not None:
+        try:
+            canary = read_canary(canary_aws.read_text(encoding="utf-8", errors="replace"))
+        except ValueError as exc:
+            raise _fail(f"{canary_aws.name}: {exc}") from None
+    kinds = [k.strip() for k in only.split(",") if k.strip()] if only else list(KINDS)
+    try:
+        planned, notes = plan_decoys(ctx.home, ctx.key or b"", {d.kind for d in registry.active()},
+                                     kinds=kinds, canary=canary)  # fmt: skip
+    except ValueError as exc:
+        raise _fail(str(exc)) from None
+    render_tripwire_plan(planned, notes, view, console)
+    if not apply:
+        console.print(
+            "\nDry run: nothing was planted. Plant with `honeyjar tripwire plant --apply`; "
+            "choose kinds with `--only aws,npm,token-file,dotenv`."
+        )
+        return
+    if not planned:
+        return
+    store = keychain.default_store()
+    backups = Backups(ctx.home, ctx.key or b"", store)
+    actions = to_actions(planned, backups.hash)
+    if store is None and any(a.needs_backup for a in actions):
+        refused = [a.key for a in actions if a.needs_backup]
+        actions = [a for a in actions if not a.needs_backup]
+        err_console.print(f"[yellow]{escape(NO_KEYCHAIN_BACKUP)}[/yellow] Skipping "
+                          + escape(", ".join(refused)) + ".")  # fmt: skip
+    chosen = confirm(actions, view, _ask)
+    if not chosen:
+        console.print("Nothing planted.")
+        return
+    result = plant(ctx, planned, chosen, backups)
+    for decoy in result.planted:
+        console.print(f"  planted {escape(decoy.id)}")
+    for decoy_id, reason in result.skipped:
+        console.print(f"  [yellow]skipped {escape(decoy_id)}: {escape(reason)}[/yellow]")
+    if result.planted:
+        console.print(
+            f"Planted {len(result.planted)} decoy(s) in run {result.run_id}. See them with "
+            "`honeyjar tripwire status`, try the alert with `honeyjar tripwire test`, and "
+            "remove them with `honeyjar tripwire remove --apply`."
+        )
+    if canary_aws is not None and result.planted:
+        console.print(
+            f"Delete {escape(canary_aws.name)} now: honeyjar planted the keys and keeps no copy."
+        )
+
+
+@tripwire_app.command("remove")
+def tripwire_remove(
+    ids: Annotated[
+        list[str] | None,
+        typer.Argument(help="Decoy IDs (or prefixes) to remove. Default: all.", show_default=False),
+    ] = None,
+    home: HomeOption = None,
+    apply: Annotated[bool, typer.Option("--apply", help="Remove them.")] = False,
+    force: Annotated[
+        bool, typer.Option("--force", help="Delete decoy files even if they changed.")
+    ] = False,
+) -> None:
+    """Remove planted decoys, restoring changed files from their encrypted backups."""
+    ctx = _context(home, None, DEFAULT_MAX_DEPTH)
+    view = PathView(ctx.home, ctx.real_home)
+    decoys = _registry(ctx.home).decoys
+    if ids:
+        decoys = [d for d in decoys if any(d.id == i or d.id.startswith(i) for i in ids)]
+    if not decoys:
+        console.print("No decoys to remove.")
+        return
+    for decoy in decoys:
+        console.print(f"  {escape(decoy.id)} ({escape(view.show(decoy.file(ctx.home)))})")
+    if not apply:
+        console.print(
+            "Dry run: nothing was removed. Remove with `honeyjar tripwire remove --apply`."
+        )
+        return
+    store = keychain.default_store()
+    backups = Backups(ctx.home, ctx.key or b"", store)
+    failed = 0
+    for decoy, problem in remove(ctx, decoys, backups, force=force):
+        if problem is None:
+            console.print(f"  removed {escape(decoy.id)}")
+        else:
+            failed += 1
+            console.print(f"  [yellow]not removed {escape(decoy.id)}: {escape(problem)}[/yellow]")
+    raise typer.Exit(code=1 if failed else 0)
+
+
+@tripwire_app.command("status")
+def tripwire_status(home: HomeOption = None) -> None:
+    """Show planted decoys and recent alerts."""
+    ctx = _context(home, None, DEFAULT_MAX_DEPTH)
+    registry = _registry(ctx.home)
+    render_tripwire_status(registry.decoys, AlertLog(ctx.home).read(), ctx.home,
+                           PathView(ctx.home, ctx.real_home), console,
+                           _detection_line(ctx.home))  # fmt: skip
+
+
+@tripwire_app.command("check")
+def tripwire_check(home: HomeOption = None, no_notify: NotifyOption = False) -> None:
+    """Report decoys read since the last check (access times), then re-arm them.
+
+    Exits 1 when it finds a read, so it can run from cron or launchd.
+    """
+    ctx = _context(home, None, DEFAULT_MAX_DEPTH)
+    _registry(ctx.home)
+    alerts = tripwire_core.check(ctx.home, notifier=None if no_notify else notify)
+    real = [a for a in alerts if a.ignored is None]
+    for alert in alerts:
+        console.print(Text(f"  {alert_line(alert)}", style="red" if alert in real else "dim"))
+    if not real:
+        console.print("No decoy reads since the last check.")
+    if not atime_works(ctx.home):
+        err_console.print("[yellow]Warning:[/yellow] reading a file does not update its access "
+                          "time on this volume, so checks cannot see reads.")  # fmt: skip
+    raise typer.Exit(code=1 if real else 0)
+
+
+@tripwire_app.command("watch")
+def tripwire_watch(
+    home: HomeOption = None,
+    no_notify: NotifyOption = False,
+    include_benign: Annotated[
+        bool, typer.Option("--include-benign", help="Also alert on indexers, backups, editors.")
+    ] = False,
+) -> None:
+    """Watch decoys live and alert on every read (Linux, inotify). Stop with Ctrl-C."""
+    ctx = _context(home, None, DEFAULT_MAX_DEPTH)
+    _registry(ctx.home)
+    source = tripwire_core.inotify_or_none()
+    if source is None:
+        raise _fail("live watching needs Linux inotify; on macOS run `honeyjar tripwire "
+                    "check` regularly instead (see docs/tripwire.md)")  # fmt: skip
+    console.print("Watching decoys. Stop with Ctrl-C.")
+    try:
+        tripwire_core.watch(
+            ctx.home, source, stop=lambda: False,
+            on_alert=lambda a: console.print(Text(f"  {alert_line(a)}", style="red")),
+            on_problem=lambda p: err_console.print(f"[yellow]Warning:[/yellow] {escape(p)}"),
+            notifier=None if no_notify else notify, include_benign=include_benign,
+        )  # fmt: skip
+    except KeyboardInterrupt:
+        console.print("Stopped.")
+    finally:
+        source.close()
+
+
+@tripwire_app.command("service")
+def tripwire_service(
+    home: HomeOption = None,
+    install: Annotated[
+        bool, typer.Option("--install", help="Write the unit to ~/.config/systemd/user.")
+    ] = False,
+) -> None:
+    """Print (or install) a systemd user service that runs `tripwire watch` (Linux)."""
+    resolved = resolve_home(home)
+    executable = shutil.which("honeyjar") or str(Path(sys.argv[0]).resolve())
+    unit = systemd_unit(executable, resolved if home is not None else None)
+    if not install:
+        console.print(unit, markup=False, highlight=False)
+        console.print(f"Install with `honeyjar tripwire service --install`, then "
+                      f"`systemctl --user enable --now {SERVICE_NAME}`.")  # fmt: skip
+        return
+    folder = resolved / ".config/systemd/user"
+    target = folder / SERVICE_NAME
+    if target.exists():
+        raise _fail(f"{display_path(None, target)} already exists; remove it first")
+    folder.mkdir(parents=True, exist_ok=True)
+    atomic_create(target, unit.encode(), mode=0o644)
+    console.print(f"Wrote {escape(display_path(None, target))}. Start it with:\n"
+                  f"  systemctl --user daemon-reload\n"
+                  f"  systemctl --user enable --now {SERVICE_NAME}")  # fmt: skip
 
 
 class ReportFormat(StrEnum):

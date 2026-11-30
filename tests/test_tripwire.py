@@ -21,32 +21,21 @@ from rich.text import Text
 from typer.testing import CliRunner, Result
 
 from honeyjar import keychain
-from honeyjar.backup import Backups, list_runs
+from honeyjar.backup import list_runs
 from honeyjar.cli import app
 from honeyjar.detectors.base import ScanContext
+from honeyjar.redact import fingerprint
 from honeyjar.scanner import run_scan
 from honeyjar.tripwire import alerts, core, sources, tokens
 from honeyjar.tripwire.alerts import AccessEvent, AlertLog, ProcessInfo
-from honeyjar.tripwire.decoys import (
-    KINDS,
-    plan_decoys,
-    read_canary,
-    strip_aws_profile,
-    strip_npm_scope,
-)
+from honeyjar.tripwire.decoys import read_canary, strip_aws_profile, strip_npm_scope
 from honeyjar.tripwire.registry import REGISTRY, Registry
 from honeyjar.tripwire.sources import FakeSource
 from honeyjar.vault import Vault
 
 runner = CliRunner()
-
-
 KEY = b"k" * 32
-
-
 CANARY_KEY_ID = "AKIAZZCANARY0000TEST"
-
-
 CANARY_SECRET = "FAKEcanarySecret0000000000000000000000ab"  # 40 characters
 
 
@@ -69,30 +58,10 @@ def _tree(home: Path) -> dict[str, tuple[str, int]]:
     return state
 
 
-def _backups(ctx: ScanContext) -> Backups:
-    return Backups(ctx.home, ctx.key or b"", keychain.default_store())
-
-
-def _plant(home: Path, *extra: str) -> None:
-    """Plant decoys through the API; accepts --only and --canary-aws like the CLI will."""
-    args = list(extra)
-    kinds = args[args.index("--only") + 1].split(",") if "--only" in args else list(KINDS)
-    canary = None
-    if "--canary-aws" in args:
-        canary = read_canary(Path(args[args.index("--canary-aws") + 1]).read_text())
-    ctx = ScanContext.create(home)
-    planted = {d.kind for d in Registry.load(home).active()}
-    planned, _ = plan_decoys(home, ctx.key or b"", planted, kinds=kinds, canary=canary)
-    backups = _backups(ctx)
-    result = core.plant(ctx, planned, core.to_actions(planned, backups.hash), backups)
-    assert not result.skipped, result.skipped
-
-
-def _remove(home: Path, *ids: str, force: bool = False) -> dict[str, str | None]:
-    ctx = ScanContext.create(home)
-    decoys = [d for d in Registry.load(home).decoys
-              if not ids or any(d.id.startswith(i) for i in ids)]  # fmt: skip
-    return {d.id: problem for d, problem in core.remove(ctx, decoys, _backups(ctx), force=force)}
+def _plant(home: Path, *extra: str) -> Result:
+    result = _cli("tripwire", "plant", "--home", str(home), "--apply", *extra, answers="a\n")
+    assert result.exit_code == 0, result.output
+    return result
 
 
 def _registry(home: Path) -> Registry:
@@ -158,49 +127,92 @@ def test_real_looking_values_are_not_decoys() -> None:
 # --- planting and removing ---
 
 
-def test_plan_lists_four_decoys_and_changes_nothing(home: Path) -> None:
+def test_dry_run_plants_nothing(home: Path) -> None:
     before = _tree(home)
-    planned, notes = plan_decoys(home, KEY, set())
-    assert [p.id for p in planned] == [
-        "aws-profile:backup-admin", "npm-scope:@billing-internal",
-        "token-file:~/.config/release-bot/token", "dotenv:~/projects/legacy-billing-api/.env",
-    ]  # fmt: skip
-    assert notes == []
+    result = _cli("tripwire", "plant", "--home", str(home))
+    assert result.exit_code == 0, result.output
+    text = _plain(result)
+    for decoy_id in ("aws-profile:backup-admin", "npm-scope:@billing-internal",
+                     "token-file:~/.config/release-bot/token",
+                     "dotenv:~/projects/legacy-billing-api/.env"):  # fmt: skip
+        assert decoy_id in text
+    assert "Dry run: nothing was planted." in text
     assert _tree(home) == before
+    assert not (home / REGISTRY).exists()
 
 
 def test_plant_and_remove_round_trip_is_byte_identical(home: Path) -> None:
     original = _tree(home)
-    _plant(home)
+    planted = _plant(home)
+    assert "Planted 4 decoy(s)" in _plain(planted)
+
     registry = _registry(home)
     assert sorted(d.kind for d in registry.decoys) == ["aws-profile", "dotenv", "npm-scope",
                                                        "token-file"]  # fmt: skip
     assert (home / REGISTRY).stat().st_mode & 0o777 == 0o600
-    assert "[backup-admin]" in (home / ".aws/credentials").read_text()
+    aws = (home / ".aws/credentials").read_text()
+    assert "[default]" in aws
+    assert "[backup-admin]" in aws
+    npmrc = (home / ".npmrc").read_text()
+    assert "@billing-internal:registry=https://npm.billing.internal/" in npmrc
+    assert "//registry.npmjs.org/:_authToken=FAKE-npm-token-honeyjar-0001" in npmrc
     for path in _whole_files(home):
         assert path.stat().st_mode & 0o777 == 0o600
+    # The registry and the backups hold no decoy value.
+    values = re.findall(r"(?:AKIA|ghp_|npm_|sk_live_)[A-Za-z0-9]+", aws + npmrc + "".join(
+        p.read_text() for p in _whole_files(home)))  # fmt: skip
+    assert len(values) >= 5
     honeyjar_files = b"".join(p.read_bytes() for p in (home / ".honeyjar").rglob("*")
                               if p.is_file())  # fmt: skip
-    for path in _whole_files(home):
-        for value in re.findall(rb"(?:AKIA|ghp_|sk_live_)[A-Za-z0-9]+", path.read_bytes()):
-            assert value not in honeyjar_files
-    assert set(_remove(home).values()) == {None}
+    for value in values:
+        assert value.encode() not in honeyjar_files
+
+    dry = _cli("tripwire", "remove", "--home", str(home))
+    assert "Dry run: nothing was removed." in _plain(dry)
+    removed = _cli("tripwire", "remove", "--home", str(home), "--apply")
+    assert removed.exit_code == 0, removed.output
     assert _tree(home) == original
     assert _registry(home).decoys == []
     [run], _ = list_runs(home)
     assert run.status == "undone"
 
 
-def test_plan_skips_planted_kinds_and_taken_names(home: Path) -> None:
+def test_plant_is_idempotent(home: Path) -> None:
+    _plant(home)
+    again = _cli("tripwire", "plant", "--home", str(home))
+    text = _plain(again)
+    assert "No decoys to plant." in text
+    assert "skipped aws: already planted" in text
+
+
+def test_only_and_unknown_kinds(home: Path) -> None:
     _plant(home, "--only", "token-file")
+    assert [d.kind for d in _registry(home).decoys] == ["token-file"]
+    bad = _cli("tripwire", "plant", "--home", str(home), "--only", "ssh")
+    assert bad.exit_code == 2
+    assert "unknown decoy kind: ssh" in bad.output
+
+
+def test_names_avoid_existing_profiles_scopes_and_folders(home: Path) -> None:
     (home / ".aws/config").write_text("[profile backup-admin]\nregion = eu-west-1\n")
+    (home / ".npmrc").write_text((home / ".npmrc").read_text() + "@billing-internal:x=y\n")
+    (home / ".config/release-bot").mkdir(parents=True)
     (home / "projects/legacy-billing-api").mkdir()
-    planned, notes = plan_decoys(home, KEY, {d.kind for d in _registry(home).active()})
-    assert [p.id for p in planned] == ["aws-profile:prod-backup", "npm-scope:@billing-internal",
-                                       "dotenv:~/projects/billing-api-old/.env"]  # fmt: skip
-    assert notes == ["token-file: already planted"]
-    with pytest.raises(ValueError, match="unknown decoy kind: ssh"):
-        plan_decoys(home, KEY, set(), kinds=["ssh"])
+    text = _plain(_cli("tripwire", "plant", "--home", str(home)))
+    assert "aws-profile:prod-backup" in text
+    assert "npm-scope:@platform-internal" in text
+    assert "token-file:~/.config/deploy-hooks/token" in text
+    assert "dotenv:~/projects/billing-api-old/.env" in text
+
+
+def test_missing_files_are_created_and_removed(tmp_path: Path) -> None:
+    home = tmp_path / "empty"
+    home.mkdir()
+    _plant(home)
+    assert (home / ".aws/credentials").read_text().startswith("[backup-admin]\n")
+    assert (home / "legacy-billing-api/.env").exists()  # no projects folder: under home
+    _cli("tripwire", "remove", "--home", str(home), "--apply")
+    assert sorted(p.name for p in home.iterdir()) == [".honeyjar"]
 
 
 def test_remove_cuts_decoys_out_of_files_changed_since(home: Path) -> None:
@@ -211,43 +223,35 @@ def test_remove_cuts_decoys_out_of_files_changed_since(home: Path) -> None:
         handle.write("save-exact=true\n")
     with (home / ".aws/credentials").open("a") as handle:
         handle.write("\n[work]\naws_access_key_id = AKIAFAKEWORK00000001\n")
-    assert set(_remove(home).values()) == {None}
+    result = _cli("tripwire", "remove", "--home", str(home), "--apply")
+    assert result.exit_code == 0, result.output
     assert (home / ".npmrc").read_text() == before_npmrc + "save-exact=true\n"
     assert (home / ".aws/credentials").read_text() == (
         before_aws + "\n[work]\naws_access_key_id = AKIAFAKEWORK00000001\n"
     )
+    assert _registry(home).decoys == []
+
+
+def test_remove_one_by_id_prefix(home: Path) -> None:
+    _plant(home)
+    result = _cli("tripwire", "remove", "token-file", "--home", str(home), "--apply")
+    assert result.exit_code == 0, result.output
+    assert "removed token-file:~/.config/release-bot/token" in _plain(result)
+    assert not (home / ".config/release-bot").exists()
+    assert len(_registry(home).decoys) == 3
 
 
 def test_changed_decoy_file_needs_force(home: Path) -> None:
     _plant(home, "--only", "token-file")
     [path] = _whole_files(home)
     path.write_text("edited\n")
-    [problem] = _remove(home).values()
-    assert problem is not None
-    assert "use --force" in problem
+    refused = _cli("tripwire", "remove", "--home", str(home), "--apply")
+    assert refused.exit_code == 1
+    assert "use --force" in _plain(refused)
     assert _registry(home).decoys[0].state == "active"
-    assert set(_remove(home, force=True).values()) == {None}
+    forced = _cli("tripwire", "remove", "--home", str(home), "--apply", "--force")
+    assert forced.exit_code == 0
     assert not path.exists()
-
-
-def test_missing_files_are_created_and_removed(tmp_path: Path) -> None:
-    home = tmp_path / "empty"
-    home.mkdir()
-    _plant(home)
-    assert (home / ".aws/credentials").read_text().startswith("[backup-admin]\n")
-    assert (home / "legacy-billing-api/.env").exists()
-    _remove(home)
-    assert sorted(p.name for p in home.iterdir()) == [".honeyjar"]
-
-
-def test_plant_canary_api(home: Path, tmp_path: Path) -> None:
-    original = _tree(home)
-    _plant(home, "--canary-aws", str(_canary_file(tmp_path)))
-    [decoy] = _registry(home).decoys
-    assert decoy.kind == "canary-aws"
-    assert CANARY_SECRET in (home / ".aws/credentials").read_text()
-    _remove(home)
-    assert _tree(home) == original
 
 
 def test_strip_helpers_refuse_values_that_are_not_ours() -> None:
@@ -280,6 +284,33 @@ def _canary_file(tmp_path: Path) -> Path:
     return path
 
 
+def test_plant_canary(home: Path, tmp_path: Path) -> None:
+    original = _tree(home)
+    result = _plant(home, "--canary-aws", str(_canary_file(tmp_path)))
+    text = _plain(result)
+    assert "canary-aws:backup-admin" in text
+    assert "Delete canary-credentials now" in text
+    assert CANARY_SECRET not in result.output
+    [decoy] = _registry(home).decoys
+    assert decoy.kind == "canary-aws"
+    assert not decoy.watched
+    assert CANARY_SECRET in (home / ".aws/credentials").read_text()
+    assert CANARY_SECRET.encode() not in b"".join(
+        p.read_bytes() for p in (home / ".honeyjar").rglob("*") if p.is_file()
+    )
+    # The scan does not report the canary as a plaintext secret.
+    assert not [f for f in run_scan(ScanContext.create(home)).findings
+                if f.fingerprint == fingerprint(CANARY_SECRET, decoy_key(home))]  # fmt: skip
+    _cli("tripwire", "remove", "--home", str(home), "--apply")
+    assert _tree(home) == original
+
+
+def decoy_key(home: Path) -> bytes:
+    ctx = ScanContext.create(home)
+    assert ctx.key is not None
+    return ctx.key
+
+
 @pytest.mark.parametrize(
     ("text", "message"),
     [("not ini", "not an AWS credentials file"),
@@ -291,7 +322,7 @@ def test_bad_canary_files(text: str, message: str) -> None:
         read_canary(text)
 
 
-# --- honeyjar never trips its own wires ---
+# --- honeyjar never trips its own wires -----------------------------------------------------
 
 
 @pytest.fixture
@@ -320,7 +351,8 @@ def test_scan_harden_and_report_never_open_decoys(home: Path, opened: list[str])
     decoys = {os.path.realpath(p) for p in _whole_files(home)}
     assert len(decoys) == 2
     opened.clear()
-    for args in (["scan"], ["scan", "--json"], ["report"], ["harden"]):
+    for args in (["scan"], ["scan", "--json"], ["report"], ["harden"],
+                 ["tripwire", "status"]):  # fmt: skip
         result = _cli(*args, "--home", str(home))
         assert result.exit_code in (0, 1), (args, result.output)
     applied = _cli("harden", "--home", str(home), "--apply", answers="a\n")
@@ -394,6 +426,9 @@ def test_watch_alerts_and_logs(home: Path, notifications: list[list[str]]) -> No
     assert log.stat().st_mode & 0o777 == 0o600
     assert len(notifications) == 1
     assert "release-bot/token was read by node (pid 4242)" in " ".join(notifications[0])
+    status = _plain(_cli("tripwire", "status", "--home", str(home)))
+    assert "opened (inotify), node pid 4242 (/usr/local/bin/node)" in status
+    assert "present" in status
 
 
 def test_alert_log_is_append_only(home: Path) -> None:
@@ -417,6 +452,8 @@ def test_benign_readers_are_logged_but_not_alerted(
     [alert] = AlertLog(home).read()
     assert alert.ignored == "benign reader mdworker_shared"
     assert notifications == []
+    status = _plain(_cli("tripwire", "status", "--home", str(home)))
+    assert "1 read(s) by known benign readers ignored" in status
     _watch(home, [_event(token, process=spotlight)], include_benign=True)
     assert AlertLog(home).read()[-1].ignored is None
 
@@ -460,19 +497,35 @@ def atime_home(home: Path, tmp_path: Path) -> Path:
 
 def test_check_reports_each_read_once_and_rearms(atime_home: Path) -> None:
     home = atime_home
-    assert core.check(home, notifier=None) == []
+    first = _cli("tripwire", "check", "--home", str(home))
+    assert first.exit_code == 0
+    assert "No decoy reads since the last check." in _plain(first)
     env = home / "projects/legacy-billing-api/.env"
     env.read_bytes()
     env.read_bytes()
-    [alert] = core.check(home, notifier=None)
-    assert (alert.decoy, alert.event) == ("dotenv:~/projects/legacy-billing-api/.env", "atime")
-    assert core.check(home, notifier=None) == []  # re-armed
+    second = _cli("tripwire", "check", "--home", str(home), "--no-notify")
+    assert second.exit_code == 1
+    assert "dotenv:~/projects/legacy-billing-api/.env read since the last check" in _plain(second)
+    assert "release-bot" not in _plain(second)
+    assert _cli("tripwire", "check", "--home", str(home)).exit_code == 0  # re-armed
 
 
 def test_check_reports_deleted_decoys(atime_home: Path) -> None:
     (atime_home / ".config/release-bot/token").unlink()
-    [alert] = core.check(atime_home, notifier=None)
-    assert (alert.decoy, alert.event) == ("token-file:~/.config/release-bot/token", "missing")
+    result = _cli("tripwire", "check", "--home", str(atime_home), "--no-notify")
+    assert result.exit_code == 1
+    assert "token-file:~/.config/release-bot/token deleted" in _plain(result)
+    assert "missing" in _plain(_cli("tripwire", "status", "--home", str(atime_home)))
+
+
+# --- tripwire test (the demo) ------------------------------------------------------
+
+
+def test_watch_needs_linux(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(core, "inotify_or_none", lambda: None)
+    result = _cli("tripwire", "watch", "--home", str(home))
+    assert result.exit_code == 2
+    assert "tripwire check" in result.output
 
 
 # --- inotify ---
@@ -541,9 +594,9 @@ def test_inotify_sees_a_read_and_not_honeyjar(home: Path, inotify: sources.Inoti
     _plant(home)
     paths = core.watched_paths(_registry(home), home)
     assert inotify.watch(paths) == []
-    for args in (["scan"], ["harden"], ["report"]):
+    for args in (["scan"], ["harden"], ["report"], ["tripwire", "status"],
+                 ["tripwire", "check", "--no-notify"]):  # fmt: skip
         _cli(*args, "--home", str(home))
-    core.check(home, notifier=None)
     assert _drain(inotify, wait=1.0) == []
     token = home / ".config/release-bot/token"
     # A separate reader that keeps the file open briefly, so it can be attributed.
@@ -579,3 +632,25 @@ def test_inotify_watch_loop_end_to_end(
     [alert] = AlertLog(home).read()
     assert alert.backend == "inotify"
     assert len(notifications) == 1
+
+
+# --- misc commands ---
+
+
+def test_status_without_decoys_hides_the_real_home(sandbox_home: Path) -> None:
+    result = _cli("tripwire", "status")
+    assert result.exit_code == 0
+    assert "No decoys planted." in _plain(result)
+    assert str(sandbox_home) not in result.output
+
+
+def test_service_unit(home: Path) -> None:
+    printed = _plain(_cli("tripwire", "service", "--home", str(home)))
+    assert "tripwire watch --home" in printed
+    assert "[Install]" in printed
+    installed = _cli("tripwire", "service", "--home", str(home), "--install")
+    assert installed.exit_code == 0, installed.output
+    unit = home / ".config/systemd/user/honeyjar-tripwire.service"
+    assert "ExecStart=" in unit.read_text()
+    again = _cli("tripwire", "service", "--home", str(home), "--install")
+    assert again.exit_code == 2
