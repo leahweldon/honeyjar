@@ -25,6 +25,7 @@ from honeyjar.harden import Kind, apply_actions, build_plan, history_lines, sele
 from honeyjar.keys import load_or_create_key
 from honeyjar.scanner import run_scan
 from tests.conftest import PlantedIdentifier, PlantedSecret
+from tests.helpers import column_cells
 
 runner = CliRunner()
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
@@ -495,3 +496,16 @@ def test_no_secret_in_subprocess_arguments_or_output(
     for output in (applied.output, undone.output):
         assert data_key not in output
         assert "FAKE-" not in output
+
+
+def test_plan_never_truncates_paths(fake_home: Path) -> None:
+    long_rel = ".config/github-copilot/hosts.json"
+    (fake_home / ".config/github-copilot").mkdir(parents=True)
+    (fake_home / long_rel).write_text('{"github.com": {"oauth_token": "FAKE-copilot-token-0001"}}')
+    (fake_home / long_rel).chmod(0o644)
+    for width in ("80", "60"):
+        result = runner.invoke(app, ["harden", "--home", str(fake_home)], env={"COLUMNS": width})
+        text = _plain(result)
+        files = column_cells(text, "File", "Change", "#")
+        assert f"~/{long_rel}" in files, files
+        assert not any("…" in cell for cell in files)

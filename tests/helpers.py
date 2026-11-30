@@ -44,3 +44,26 @@ def pem(label: str, body: str, headers: str = "") -> str:
     """
     kind = f"{label}PRIVATE KEY-----"
     return f"-----BEGIN {kind}\n{headers}{body}\n-----END {kind}\n"
+
+
+def column_cells(output: str, column: str, next_column: str, row_key: str) -> list[str]:
+    """Reassemble the cells of one column from a rendered Rich table.
+
+    ``row_key`` names a column that is non-empty only on the first line of
+    each row, so wrapped lines can be joined back into whole cells.
+    """
+    lines = output.splitlines()
+    header = next(i for i, ln in enumerate(lines) if column in ln and next_column in ln)
+    head = lines[header]
+    start, end = head.index(column), head.index(next_column)
+    key_start = head.index(row_key)
+    key_end = key_start + len(row_key)
+    cells: list[str] = []
+    for line in lines[header + 2 :]:
+        if not line.strip():
+            break
+        if line[key_start:key_end].strip():
+            cells.append("")
+        if cells:
+            cells[-1] += line[start:end].strip()
+    return cells

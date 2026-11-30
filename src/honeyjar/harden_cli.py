@@ -29,8 +29,12 @@ NO_KEYCHAIN = (
 def render_plan(plan: Plan, view: PathView, console: Console) -> None:
     if plan.actions:
         table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
-        for column in ("#", "Action", "File", "Change", "Why", "Reversible"):
-            table.add_column(column, justify="right" if column == "#" else "left")
+        table.add_column("#", justify="right", no_wrap=True)
+        table.add_column("Action", no_wrap=True)
+        # Paths and changes wrap; they are never cut short with an ellipsis.
+        for column in ("File", "Change", "Why"):
+            table.add_column(column, overflow="fold")
+        table.add_column("Reversible", overflow="fold")
         for action in plan.actions:
             table.add_row(
                 str(action.id),
