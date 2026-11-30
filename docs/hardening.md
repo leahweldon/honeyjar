@@ -6,7 +6,9 @@ default it is a **dry run**: it prints the plan and changes nothing.
 ```sh
 honeyjar harden                    # dry run: print the plan
 honeyjar harden --apply            # ask before each action: [y]es/[n]o/[a]ll/[q]uit
-honeyjar harden --apply --only 1,3-5
+honeyjar harden --apply --only npm-config,perm:~/.ssh   # choose actions by ID
+honeyjar harden --apply --only 1,3-5                    # or by number, as a convenience
+honeyjar harden --apply --only uv-config                # opt-in actions: by ID only
 honeyjar undo                      # restore the latest run
 honeyjar undo <run-id> [--force]   # a specific run (ID or unique prefix)
 honeyjar undo --list               # list runs; offers to delete runs older than 30 days
@@ -18,10 +20,25 @@ are listed separately under **Advice (not automated)** and are never done for
 you. With `q`, honeyjar stops asking and applies only the actions already
 answered `y`.
 
+Every action has a stable ID that does not change when other actions come or
+go. Numbers are only positions in the current plan, so prefer IDs in
+scripts and notes.
+
+| Action | ID |
+| --- | --- |
+| Permission fix | `perm:<path>`, e.g. `perm:~/.ssh` |
+| Package-manager settings | `<tool>-config`: `npm-config`, `pnpm-config`, `yarn-config`, `bun-config`, `pip-config`, `uv-config` |
+| Shell history | `history:<path>`, e.g. `history:~/.zsh_history` |
+
+The plan shows each ID. Each confirmation prompt names it with its number,
+e.g. `Apply npm-config (~/.npmrc) (#4): …`, and so do the results.
+
 When `--only` leaves actions out, or the plan has opt-in actions, a
 **Status** column shows each row as `selected`, `skipped (not selected)` or
-`opt-in: add with --only N`. Opt-in actions are never applied by `--apply`
-or `a` (all). They run only when you name them with `--only`.
+`opt-in: add with --only <ID>`. Opt-in actions are never applied by
+`--apply` alone, by `a` (all), or by a number range. They run only when you
+name them by ID. A bare number that points at one is an error that tells
+you its ID, so a plan that shifted cannot apply one by accident.
 
 After `--apply`, honeyjar saves a snapshot of the state before and after the
 run (as `scan --save` does) and prints the score change. Package-manager
@@ -119,14 +136,26 @@ that version does not support. Each one left out becomes an advice item:
 
 How the check runs:
 
-- `<tool> --version` is run by its absolute path from `PATH`, with stdin
-  closed and a 3-second timeout.
+- Every install is checked: each folder on `PATH` plus `/usr/local/bin`,
+  `/opt/homebrew/bin` and `/usr/bin`, with symlinks to the same binary counted
+  once. All installs of a tool read the same user config, so settings follow
+  the **oldest** version found. The plan lists the installs and their versions
+  as advice, e.g. "pip installs found: /usr/bin/pip3 21.2.4;
+  /opt/homebrew/bin/pip3 26.0.1".
+- On macOS, `/usr/bin/pip3` is Apple's stub. It is checked only when
+  `xcode-select -p` reports installed developer tools, because otherwise
+  running it opens an install dialog.
+- `<tool> --version` is run by absolute path, with stdin closed and a
+  3-second timeout. Output that mixes warnings with the version is read from
+  the line that holds only the version.
 - It runs in its own process group, and the whole group is killed on
   timeout, so a stuck child process cannot keep honeyjar waiting.
 - `COREPACK_ENABLE_NETWORK=0` is set, so a Corepack shim for npm or pnpm cannot
   download anything.
-- If no version is reported, the settings that need a minimum version are left
-  out and the advice says so.
+- If an install reports no version, the settings that need a minimum version
+  are left out and the advice says so. Settings with no minimum still apply,
+  so npm 10 still gets `ignore-scripts=true`; only the cooldown becomes
+  "Upgrade npm to 11.10.0 to enable min-release-age".
 - Tools that are only configured, not on `PATH`, are not checked.
 
 #### uv: why the user-level cooldown is opt-in
@@ -155,7 +184,8 @@ What uv's documentation says
   is observed behaviour, not documented behaviour.
 
 So honeyjar plans the user-level setting but marks it `opt-in`. It is applied
-only if you select it with `--only`, and its note explains the risk. The
+only if you select it by ID with `--only uv-config`, and its note explains
+the risk. The
 recommended alternative, listed as advice, is a per-project cooldown:
 
 ```toml
