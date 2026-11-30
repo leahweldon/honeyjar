@@ -795,8 +795,9 @@ def _plan_migrations(
         if not moves:
             return
         names = ", ".join(m.name for m in moves)
+        count = f"{len(moves)} secret{'s' if len(moves) > 1 else ''}"
         exec_hint = " ".join(EXEC_NOTE.format(name=m.name, env=m.env) for m in moves[:1])
-        add(Kind.MIGRATE, path, f"move {len(moves)} secret(s) to the vault ({names})", reason,
+        add(Kind.MIGRATE, path, f"move {count} to the vault ({names})", reason,
             key=key, migration=FileMigration(transform), opt_in_only=opt_in,
             note=f"{note} {exec_hint}", done=f"moved {names} to the vault")  # fmt: skip
 
@@ -842,8 +843,7 @@ def _plan_git_migration(
     entries = parse_git_credentials(text) if text else []
     if not entries:
         return
-    gits = find_tools("git")
-    helper = find_helper(gits[0], platform) if gits else None
+    helper = next(filter(None, (find_helper(git, platform) for git in find_tools("git"))), None)
     label = helper_name(platform)
     if helper is None:
         advice.append(AdviceItem(
@@ -854,7 +854,8 @@ def _plan_git_migration(
         return
     hosts = ", ".join(sorted({e.host for e in entries}))
     add(Kind.MIGRATE, creds,
-        f"import {len(entries)} credential(s) ({hosts}) into git-credential-{label}, set "
+        f"import {len(entries)} credential{'s' if len(entries) > 1 else ''} ({hosts}) "
+        f"into git-credential-{label}, set "
         f"credential.helper = {label} in {view.show(home / '.gitconfig')}, delete this file",
         "plaintext git credentials", key="migrate:git-credentials",
         migration=GitMigration(helper, label, home / ".gitconfig"),

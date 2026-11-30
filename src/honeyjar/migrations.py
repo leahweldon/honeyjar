@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -245,12 +246,23 @@ def helper_name(platform: str | None = None) -> str:
 
 
 def find_helper(git: str, platform: str | None = None) -> str | None:
-    """Path of git's keychain credential helper, or None if it is not installed."""
+    """Path of git's keychain credential helper, or None if it is not installed.
+
+    git runs ``credential-<name>`` from its exec path or, failing that, from
+    PATH; installers such as git-scm.com's for macOS put the helper next to
+    ``git`` rather than in the exec path.
+    """
+    name = f"git-credential-{helper_name(platform)}"
+    folders = []
     result = run_helper([git, "--exec-path"], None)
-    if result.returncode != 0:
-        return None
-    candidate = Path(result.stdout.strip()) / f"git-credential-{helper_name(platform)}"
-    return str(candidate) if candidate.is_file() else None
+    if result.returncode == 0 and result.stdout.strip():
+        folders.append(Path(result.stdout.strip()))
+    folders += [Path(git).parent, Path(os.path.realpath(git)).parent]
+    for folder in folders:
+        candidate = folder / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
 
 
 @dataclass(frozen=True, slots=True)

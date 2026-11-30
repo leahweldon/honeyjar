@@ -333,7 +333,9 @@ class FakeGit:
 def fake_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeGit:
     exec_dir = tmp_path / "git-core"
     exec_dir.mkdir()
-    (exec_dir / f"git-credential-{helper_name()}").write_text("#!/bin/sh\nexit 1\n")
+    helper = exec_dir / f"git-credential-{helper_name()}"
+    helper.write_text("#!/bin/sh\nexit 1\n")
+    helper.chmod(0o755)
     fake = FakeGit(exec_dir)
     monkeypatch.setattr(migrations, "run_helper", fake)
     monkeypatch.setattr(
@@ -394,3 +396,18 @@ def test_git_credentials_without_gitconfig(home: Path, fake_git: FakeGit) -> Non
     _cli("undo", "--home", str(home))
     assert _state(home) == original
     assert fake_git.stored == {}
+
+
+def test_find_helper_next_to_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """git-scm.com's macOS installer puts the helper beside git, not in --exec-path."""
+    bin_dir, core = tmp_path / "bin", tmp_path / "git-core"
+    bin_dir.mkdir()
+    core.mkdir()
+    monkeypatch.setattr(migrations, "run_helper", FakeGit(core))
+    assert migrations.find_helper(str(bin_dir / "git"), "darwin") is None
+    helper = bin_dir / "git-credential-osxkeychain"
+    helper.write_text("#!/bin/sh\n")
+    assert migrations.find_helper(str(bin_dir / "git"), "darwin") is None  # not executable
+    helper.chmod(0o755)
+    assert migrations.find_helper(str(bin_dir / "git"), "darwin") == str(helper)
+    assert migrations.find_helper(str(bin_dir / "git"), "linux") is None
