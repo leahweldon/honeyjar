@@ -171,7 +171,8 @@ def history_lines(data: bytes, path: Path, ctx: ScanContext) -> list[int]:
     for index, raw in enumerate(lines):
         if not raw.strip():
             continue
-        src = SourceFile("history", path, raw.decode("utf-8", errors="replace"), key=ctx.key)
+        text = raw.decode("utf-8", errors="replace")
+        src = SourceFile("history", path, text, key=ctx.key, skip=ctx.decoys.fingerprints)
         detector.parse(src, ctx)
         if not src.findings:
             continue
@@ -815,7 +816,7 @@ def _plan_migrations(
         if text is None:
             return
         try:
-            _, moves = transform(text)
+            _, moves = transform(text, leave=ctx.is_decoy_value)
         except ValueError:
             return
         if not moves:
@@ -938,7 +939,7 @@ def _apply_file_migration(
     path = action.path
     data = path.read_bytes()
     try:
-        new_text, moves = spec.transform(data.decode("utf-8"))
+        new_text, moves = spec.transform(data.decode("utf-8"), leave=ctx.is_decoy_value)
     except (UnicodeDecodeError, ValueError):
         raise _Skip("could not be parsed") from None
     if not moves:

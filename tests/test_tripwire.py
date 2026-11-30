@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import builtins
 import hashlib
+import io
+import os
 import re
 from pathlib import Path
 
@@ -14,6 +17,7 @@ from honeyjar import keychain
 from honeyjar.backup import Backups, list_runs
 from honeyjar.cli import app
 from honeyjar.detectors.base import ScanContext
+from honeyjar.scanner import run_scan
 from honeyjar.tripwire import core, tokens
 from honeyjar.tripwire.decoys import (
     KINDS,
@@ -23,6 +27,7 @@ from honeyjar.tripwire.decoys import (
     strip_npm_scope,
 )
 from honeyjar.tripwire.registry import REGISTRY, Registry
+from honeyjar.vault import Vault
 
 runner = CliRunner()
 
@@ -275,3 +280,63 @@ def _canary_file(tmp_path: Path) -> Path:
 def test_bad_canary_files(text: str, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         read_canary(text)
+
+
+# --- honeyjar never trips its own wires ---
+
+
+@pytest.fixture
+def opened(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every path opened through open(), io.open() or os.open()."""
+    seen: list[str] = []
+    real_io_open, real_os_open = io.open, os.open
+
+    def spy_open(file: object, *args: object, **kwargs: object) -> object:
+        if isinstance(file, (str, bytes, os.PathLike)):
+            seen.append(os.path.realpath(os.fsdecode(file)))
+        return real_io_open(file, *args, **kwargs)  # type: ignore[call-overload]
+
+    def spy_os_open(path: object, *args: object, **kwargs: object) -> int:
+        seen.append(os.path.realpath(os.fsdecode(path)))  # type: ignore[arg-type]
+        return real_os_open(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(io, "open", spy_open)
+    monkeypatch.setattr(builtins, "open", spy_open)
+    monkeypatch.setattr(os, "open", spy_os_open)
+    return seen
+
+
+def test_scan_harden_and_report_never_open_decoys(home: Path, opened: list[str]) -> None:
+    _plant(home)
+    decoys = {os.path.realpath(p) for p in _whole_files(home)}
+    assert len(decoys) == 2
+    opened.clear()
+    for args in (["scan"], ["scan", "--json"], ["report"], ["harden"]):
+        result = _cli(*args, "--home", str(home))
+        assert result.exit_code in (0, 1), (args, result.output)
+    applied = _cli("harden", "--home", str(home), "--apply", answers="a\n")
+    assert applied.exit_code == 0, applied.output
+    assert "Applied" in _plain(applied)
+    assert decoys.isdisjoint(opened)
+    assert opened  # the spy saw the real config files being read
+
+
+def test_scan_does_not_report_decoys(home: Path) -> None:
+    before = {(f.path, f.fingerprint) for f in run_scan(ScanContext.create(home)).findings}
+    _plant(home)
+    after = {(f.path, f.fingerprint) for f in run_scan(ScanContext.create(home)).findings}
+    assert after == before
+
+
+def test_migrate_npm_leaves_the_decoy_token(home: Path) -> None:
+    _plant(home, "--only", "npm")
+    decoy_line = next(line for line in (home / ".npmrc").read_text().splitlines()
+                      if "npm.billing.internal/:_authToken=" in line)  # fmt: skip
+    result = _cli("harden", "--home", str(home), "--apply", "--only", "migrate:npm",
+                  answers="y\n")  # fmt: skip
+    assert result.exit_code == 0, result.output
+    npmrc = (home / ".npmrc").read_text()
+    assert "//registry.npmjs.org/:_authToken=${NPM_TOKEN?}" in npmrc
+    assert decoy_line in npmrc
+    assert [i.name for i in Vault(home, keychain.default_store(keychain.VAULT_SERVICE)).items()] \
+        == ["npm"]  # fmt: skip
