@@ -586,6 +586,36 @@ def tripwire_watch(
         source.close()
 
 
+@tripwire_app.command("test")
+def tripwire_test(home: HomeOption = None, no_notify: NotifyOption = False) -> None:
+    """Run a harmless simulated worm that reads the watched decoys, and check the alerts.
+
+    The child process only reads the decoy files and prints counts: no
+    network, no writes. Its alerts are marked [test] in the log.
+    """
+    ctx = _context(home, None, DEFAULT_MAX_DEPTH)
+    _registry(ctx.home)
+    source = tripwire_core.inotify_or_none()
+    try:
+        report = tripwire_core.run_test(ctx.home, source=source,
+                                        notifier=None if no_notify else notify)  # fmt: skip
+    except ValueError as exc:
+        raise _fail(str(exc)) from None
+    finally:
+        if source is not None:
+            source.close()
+    console.print(f"Detection: {report.backend}")
+    console.print(report.worm_output)
+    for decoy_id, count in report.counts.items():
+        mark = "[green]alert[/green]" if count == 1 else f"[red]{count} alerts[/red]"
+        console.print(f"  {mark}  {escape(decoy_id)}")
+    if report.passed:
+        console.print("Test passed: one alert per decoy read.")
+        raise typer.Exit(code=0)
+    console.print("[red]Test failed:[/red] expected exactly one alert per decoy.")
+    raise typer.Exit(code=1)
+
+
 @tripwire_app.command("service")
 def tripwire_service(
     home: HomeOption = None,

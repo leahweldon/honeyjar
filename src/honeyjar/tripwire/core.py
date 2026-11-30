@@ -7,23 +7,45 @@ is an action in a backup run, files that already exist are backed up
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
 from honeyjar.backup import BackupError, Backups, Run, backup_dir
 from honeyjar.detectors.base import ScanContext
-from honeyjar.files import atomic_write
+from honeyjar.files import atomic_write, ensure_private_dir, write_private
 from honeyjar.harden import Action, Kind, apply_actions, mark_restored, undo_entry
 from honeyjar.redact import fingerprint
 from honeyjar.tripwire.alerts import AccessEvent, Alert, Notifier, notify, record
 from honeyjar.tripwire.decoys import PlannedDecoy, strip_aws_profile, strip_npm_scope
-from honeyjar.tripwire.registry import Decoy, Registry, now_text
+from honeyjar.tripwire.registry import TRIPWIRE_DIR, Decoy, Registry, now_text
 from honeyjar.tripwire.sources import AtimeSource, InotifySource
+
+TEST_MARKER = TRIPWIRE_DIR / "test.json"
+TEST_WINDOW = timedelta(seconds=60)
+
+#: The simulated worm: reads each file it is given and counts credential-shaped
+#: strings, like a harvester would. No network, no writes, prints only counts.
+WORM = r"""
+import re, sys
+pattern = re.compile(
+    rb"AKIA[0-9A-Z]{16}|gh[pousr]_[0-9A-Za-z]{36}|npm_[0-9A-Za-z]{36}"
+    rb"|sk_live_[0-9A-Za-z]{24,}|postgres://\S+"
+)
+found = 0
+for name in sys.argv[1:]:
+    with open(name, "rb") as handle:
+        found += len(pattern.findall(handle.read()))
+print(f"simulated worm: read {len(sys.argv) - 1} files, found {found} credential-shaped strings")
+"""
 
 
 class Source(Protocol):
@@ -153,6 +175,15 @@ def _remove_one(ctx: ScanContext, decoy: Decoy, backups: Backups, *, force: bool
 # --- alerts ----------------------------------------------------------------------------
 
 
+def _marker_active(home: Path) -> bool:
+    path = home / TEST_MARKER
+    try:
+        until = json.loads(path.read_text(encoding="utf-8"))["until"]
+        return datetime.now(UTC) < datetime.fromisoformat(until)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def handle(
     home: Path,
     registry: Registry,
@@ -160,13 +191,14 @@ def handle(
     *,
     notifier: Notifier | None = notify,
     include_benign: bool = False,
-    test: bool = False,
+    test: bool | None = None,
 ) -> Alert | None:
     """Log and notify one event, unless its decoy is gone or being removed."""
     decoy = registry.get(event.decoy_id)
     if decoy is None or decoy.state != "active":
         return None
-    return record(home, event, test=test, include_benign=include_benign, notifier=notifier)
+    is_test = _marker_active(home) if test is None else test
+    return record(home, event, test=is_test, include_benign=include_benign, notifier=notifier)
 
 
 def check(
@@ -217,6 +249,29 @@ def watch(
                 on_alert(alert)
 
 
+# --- tripwire test ---------------------------------------------------------------------
+
+
+@dataclass
+class WormReport:
+    backend: str
+    worm_output: str
+    alerts: list[Alert]
+    expected: list[str]
+
+    @property
+    def counts(self) -> dict[str, int]:
+        found = dict.fromkeys(self.expected, 0)
+        for alert in self.alerts:
+            if alert.decoy in found and alert.ignored is None:
+                found[alert.decoy] += 1
+        return found
+
+    @property
+    def passed(self) -> bool:
+        return all(n == 1 for n in self.counts.values())
+
+
 def inotify_or_none(platform: str | None = None) -> InotifySource | None:
     if (platform or sys.platform) != "linux":
         return None
@@ -224,3 +279,55 @@ def inotify_or_none(platform: str | None = None) -> InotifySource | None:
         return InotifySource()
     except OSError:
         return None
+
+
+def run_test(
+    home: Path,
+    *,
+    source: Source | None = None,
+    notifier: Notifier | None = notify,
+    settle: float = 0.5,
+) -> WormReport:
+    """Run the simulated worm against the watched decoys and collect the alerts it causes."""
+    registry = Registry.load(home)
+    watched = [d for d in registry.active() if d.watched]
+    if not watched:
+        raise ValueError("no watched decoys; plant some with `honeyjar tripwire plant --apply`")
+    paths = watched_paths(registry, home)
+    if source is not None:
+        source.watch(paths)
+    else:
+        for decoy in watched:  # arm now, so only the worm's reads count
+            decoy.armed_atime_ns = AtimeSource.arm(decoy.file(home))
+        registry.save()
+    marker = home / TEST_MARKER
+    ensure_private_dir(marker.parent, home)
+    with contextlib.suppress(FileNotFoundError):
+        marker.unlink()
+    write_private(marker, json.dumps({"until": (datetime.now(UTC) + TEST_WINDOW).isoformat()}))
+    try:
+        worm = subprocess.run(  # noqa: S603 - our own interpreter and fixed script
+            [sys.executable, "-I", "-S", "-c", WORM, *map(str, paths.values())],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False,
+            env={"PATH": os.defpath},
+        )  # fmt: skip
+        if source is not None:
+            events: list[AccessEvent] = []
+            deadline = time.monotonic() + max(settle * 6, 3.0)
+            while time.monotonic() < deadline:
+                batch = source.read(timeout=settle)
+                events += batch
+                if not batch and {e.decoy_id for e in events} >= set(paths):
+                    break
+            backend = source.backend
+        else:
+            events = AtimeSource().check(watched, home)
+            registry.save()
+            backend = "atime"
+        handled = [handle(home, registry, e, notifier=notifier, test=True) for e in events]
+        alerts = [a for a in handled if a is not None]
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            marker.unlink()
+    output = worm.stdout.strip() or f"simulated worm exited with code {worm.returncode}"
+    return WormReport(backend, output, alerts, list(paths))

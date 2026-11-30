@@ -521,6 +521,37 @@ def test_check_reports_deleted_decoys(atime_home: Path) -> None:
 # --- tripwire test (the demo) ------------------------------------------------------
 
 
+def test_simulated_worm_triggers_one_alert_per_decoy(home: Path, tmp_path: Path) -> None:
+    if sys.platform != "linux" and not _atime_works(tmp_path):
+        pytest.skip("no detection backend on this file system")
+    _plant(home)
+    result = _cli("tripwire", "test", "--home", str(home))
+    text = _plain(result)
+    assert result.exit_code == 0, text
+    assert "simulated worm: read 2 files" in text
+    assert "Test passed: one alert per decoy read." in text
+    logged = AlertLog(home).read()
+    assert sorted(a.decoy for a in logged) == sorted(d.id for d in _registry(home).active()
+                                                    if d.watched)  # fmt: skip
+    assert all(a.test for a in logged)
+    assert not (home / core.TEST_MARKER).exists()
+    for value in re.findall(r"ghp_\w+", (home / ".config/release-bot/token").read_text()):
+        assert value not in result.output
+
+
+def test_tripwire_test_needs_watched_decoys(home: Path) -> None:
+    result = _cli("tripwire", "test", "--home", str(home))
+    assert result.exit_code == 2
+    assert "no watched decoys" in result.output
+
+
+def test_worm_report_counts() -> None:
+    alert = alerts.Alert("t", "a", "open", "fake", None)
+    report = core.WormReport("fake", "", [alert, alert], ["a", "b"])
+    assert report.counts == {"a": 2, "b": 0}
+    assert not report.passed
+
+
 def test_watch_needs_linux(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(core, "inotify_or_none", lambda: None)
     result = _cli("tripwire", "watch", "--home", str(home))
