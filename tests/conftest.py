@@ -91,7 +91,7 @@ def memory_keychain(
 @pytest.fixture(autouse=True)
 def no_installed_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     """Plans must not depend on which package managers the test machine has."""
-    monkeypatch.setattr("honeyjar.harden.find_tool", lambda _command: None)
+    monkeypatch.setattr("honeyjar.harden.find_tools", lambda *_commands: [])
 
 
 @pytest.fixture

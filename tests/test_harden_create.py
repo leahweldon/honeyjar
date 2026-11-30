@@ -37,7 +37,7 @@ def bin_dir(tmp_path: Path) -> Path:
 def _installed(monkeypatch: pytest.MonkeyPatch, bin_dir: Path, *commands: str) -> None:
     """Install fake executables (current versions) for ``commands``."""
     find = fake_tools(bin_dir, {c: CURRENT[c] for c in commands})
-    monkeypatch.setattr(harden_mod, "find_tool", find)
+    monkeypatch.setattr(harden_mod, "find_tools", find)
 
 
 def _cli(*args: str, answers: str = "", width: str = "200") -> Result:
@@ -135,7 +135,7 @@ def test_dry_run_creates_nothing_and_marks_creation(
     ]
     reversible = column_cells(text, "Reversible", None, "#")
     assert all(cell.startswith("yes, undo deletes") for cell in reversible)
-    assert "#1 npm. Trade-off:" in text
+    assert "npm-config: Trade-off:" in text
 
 
 def test_apply_creates_and_undo_deletes(
@@ -146,7 +146,9 @@ def test_apply_creates_and_undo_deletes(
     before = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
     applied = _plain(_cli("harden", "--home", str(home), "--apply", answers="a\n"))
     assert "No OS keychain" not in applied
-    assert "applied #1: ~/.npmrc created with ignore-scripts=true, min-release-age=7" in applied
+    assert (
+        "applied npm-config (~/.npmrc): created with ignore-scripts=true, min-release-age=7"
+    ) in applied
     npmrc = home / ".npmrc"
     assert npmrc.read_text() == CREATED_HEADER + "ignore-scripts=true\nmin-release-age=7\n"
     assert npmrc.stat().st_mode & 0o777 == 0o600
@@ -162,7 +164,7 @@ def test_apply_creates_and_undo_deletes(
     ]
 
     again = _plain(_cli("harden", "--home", str(home)))
-    assert column_cells(again, "Status", None, "#") == ["opt-in: add with --only 1"]
+    assert column_cells(again, "Status", None, "#") == ["opt-in: add with --only uv-config"]
 
     undone = _plain(_cli("undo", "--home", str(home)))
     assert "deleted ~/.npmrc, which honeyjar created" in undone
@@ -194,7 +196,7 @@ def test_created_folders_with_new_content_are_kept(
     home: Path, monkeypatch: pytest.MonkeyPatch, bin_dir: Path
 ) -> None:
     _installed(monkeypatch, bin_dir, "uv")
-    _cli("harden", "--home", str(home), "--apply", "--only", "1", answers="y\n")
+    _cli("harden", "--home", str(home), "--apply", "--only", "uv-config", answers="y\n")
     (home / ".config/uv/other.toml").write_text("x = 1\n")
     _cli("undo", "--home", str(home))
     assert not (home / ".config/uv/uv.toml").exists()

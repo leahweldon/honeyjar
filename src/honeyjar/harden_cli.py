@@ -44,17 +44,16 @@ def render_plan(
     if plan.actions:
         table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
         table.add_column("#", justify="right", no_wrap=True)
-        table.add_column("Action", no_wrap=True)
-        # Paths and changes wrap; they are never cut short with an ellipsis.
-        for column in ("File", "Change", "Why"):
+        # IDs, paths and changes wrap; they are never cut short with an ellipsis.
+        for column in ("ID", "File", "Change", "Why"):
             table.add_column(column, overflow="fold")
         table.add_column("Reversible", overflow="fold")
         if show_status:
             table.add_column("Status", overflow="fold")
         for action in plan.actions:
-            row = [
+            row: list[str | Text] = [
                 str(action.id),
-                action.kind.value,
+                Text(action.key, style="bold"),
                 Text(view.show(action.path)),
                 Text(action.change),
                 Text(action.reason),
@@ -69,7 +68,7 @@ def render_plan(
         if noted:
             console.print(Text("\nTrade-offs and how to opt back in", style="bold"))
             for action in noted:
-                console.print(Text.assemble("  ", (f"#{action.id}", "bold"), f" {action.note}"))
+                console.print(Text.assemble("  ", (action.key, "bold"), f": {action.note}"))
     else:
         console.print("Nothing to change: permissions, settings and history are already in order.")
     if plan.advice:
@@ -82,8 +81,14 @@ def _status(action: Action, chosen: bool) -> Text:
     if chosen:
         return Text("selected")
     if action.opt_in_only:
-        return Text(f"opt-in: add with --only {action.id}", style="yellow")
+        return Text(f"opt-in: add with --only {action.key}", style="yellow")
     return Text("skipped (not selected)", style="dim")
+
+
+def label(action: Action, view: PathView) -> str:
+    """The action's ID, plus its file when the ID does not already name it."""
+    shown = view.show(action.path)
+    return action.key if shown in action.key else f"{action.key} ({shown})"
 
 
 def _reversible(action: Action) -> str:
@@ -99,7 +104,7 @@ def confirm(actions: Sequence[Action], view: PathView, ask: Ask) -> list[Action]
         while True:
             answer = (
                 ask(
-                    f"Apply #{action.id} {action.kind.value} {view.show(action.path)}: "
+                    f"Apply {label(action, view)} (#{action.id}): "
                     f"{action.change}? [y]es/[n]o/[a]ll/[q]uit"
                 )
                 .strip()
@@ -140,7 +145,8 @@ def run_harden(
     if not apply:
         console.print(
             "\nDry run: nothing was changed. Apply with `honeyjar harden --apply` "
-            "(add `--only 1,3-5` to choose actions)."
+            "(choose actions with `--only` and their IDs or numbers, e.g. "
+            "`--only npm-config,perm:~/.ssh`)."
         )
         return 0
     if not selected:
@@ -151,7 +157,7 @@ def run_harden(
         selected = [a for a in selected if not a.needs_backup]
         err_console.print(
             f"[yellow]{NO_KEYCHAIN}[/yellow] Skipping "
-            + ", ".join(f"#{a.id}" for a in refused)
+            + ", ".join(a.key for a in refused)
             + ". Permission changes need no backup and can still be applied."
         )
     chosen = confirm(selected, view, ask)
@@ -165,11 +171,9 @@ def run_harden(
     after, _ = snapshots.save(after_result)
 
     for action, done in outcome.applied:
-        console.print(Text(f"  applied #{action.id}: {view.show(action.path)} {done}"))
+        console.print(Text(f"  applied {label(action, view)}: {done}"))
     for action, reason in outcome.skipped:
-        console.print(
-            Text(f"  skipped #{action.id}: {view.show(action.path)} ({reason})", style="yellow")
-        )
+        console.print(Text(f"  skipped {label(action, view)}: {reason}", style="yellow"))
     if outcome.run is not None:
         console.print(
             f"\nApplied {len(outcome.applied)} of {len(chosen)} actions in run "

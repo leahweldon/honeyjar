@@ -83,8 +83,8 @@ VERSION_OUTPUT = {
 }
 
 
-def fake_tools(bin_dir: Path, versions: dict[str, str]) -> Callable[[str], str | None]:
-    """Write fake executables and return a ``find_tool`` replacement for them.
+def fake_tools(bin_dir: Path, versions: dict[str, str]) -> Callable[..., list[str]]:
+    """Write fake executables and return a ``find_tools`` replacement for them.
 
     Each prints its version like the real tool. A version of ``""`` prints
     nothing useful; ``"slow"`` sleeps past the timeout. ``yarn`` records that
@@ -104,8 +104,7 @@ def fake_tools(bin_dir: Path, versions: dict[str, str]) -> Callable[[str], str |
         script.write_text(f"#!/bin/sh\n{body}\n")
         script.chmod(0o755)
 
-    def find(command: str) -> str | None:
-        path = bin_dir / command
-        return str(path) if path.exists() else None
+    def find(*commands: str) -> list[str]:
+        return [str(bin_dir / c) for c in commands if (bin_dir / c).exists()]
 
     return find
