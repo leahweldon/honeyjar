@@ -22,12 +22,12 @@ from honeyjar.cli import app
 from honeyjar.detectors.base import ScanContext
 from honeyjar.files import atomic_write
 from honeyjar.harden import Kind, apply_actions, build_plan, history_lines, select, undo_run
-from honeyjar.harden_cli import confirm
+from honeyjar.harden_cli import confirm, table_width_needed
 from honeyjar.keys import load_or_create_key
 from honeyjar.models import PathView
 from honeyjar.scanner import run_scan
 from tests.conftest import PlantedIdentifier, PlantedSecret
-from tests.helpers import column_cells
+from tests.helpers import column_cells, fake_tools
 
 runner = CliRunner()
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
@@ -527,12 +527,16 @@ def test_plan_never_truncates_paths(fake_home: Path) -> None:
     (fake_home / ".config/github-copilot").mkdir(parents=True)
     (fake_home / long_rel).write_text('{"github.com": {"oauth_token": "FAKE-copilot-token-0001"}}')
     (fake_home / long_rel).chmod(0o644)
-    for width in ("80", "60"):
+    for width in ("60", "80", "115", "250"):
         result = runner.invoke(app, ["harden", "--home", str(fake_home)], env={"COLUMNS": width})
         text = _plain(result)
-        files = column_cells(text, "File", "Change", "#")
-        assert f"~/{long_rel}" in files, files
-        assert not any("…" in cell for cell in files)
+        assert "…" not in text.split("Trade-offs")[0]
+        assert any(
+            line.split()[-1] == f"~/{long_rel}"
+            if line.strip().startswith("File ")
+            else f"~/{long_rel}" in line.split()
+            for line in text.splitlines()
+        ), width
 
 
 def test_apply_and_undo_wording(home: Path) -> None:
@@ -661,3 +665,97 @@ def test_ids_survive_renumbering(home: Path) -> None:
     )
     assert "applied npm-config (~/.npmrc)" in applied
     assert "exclude-newer" not in (home / ".config/uv/uv.toml").read_text()
+
+
+# --- layouts --------------------------------------------------------------------
+
+
+def _layout_text(home: Path, width: int) -> str:
+    result = runner.invoke(app, ["harden", "--home", str(home)], env={"COLUMNS": str(width)})
+    return _plain(result)
+
+
+@pytest.mark.parametrize("width", [60, 80, 100, 115, 140, 180, 220])
+def test_layout_follows_terminal_width(home: Path, width: int) -> None:
+    _, _, plan = _plan(home)
+    view = PathView(home, None)
+    needed = table_width_needed(plan.actions, view, show_status=True)  # uv-config is opt-in
+    text = _layout_text(home, width)
+    plan_part = text.split("\nPlan\n", 1)[1].split("Trade-offs and how to opt back in")[0]
+    paths = [view.show(a.path) for a in plan.actions]
+    if width >= needed:
+        header = next(line for line in plan_part.splitlines() if "Reversible" in line)
+        assert header.split()[:3] == ["#", "ID", "File"]
+        assert column_cells(plan_part, "ID", "File", "#")[3] == "npm-config"
+        files = column_cells(plan_part, "File", "Change", "#")
+        assert files == paths
+        for line in plan_part.splitlines():
+            assert len(line.rstrip()) <= width
+    else:
+        assert not any("Reversible" in line and "Why" in line for line in plan_part.splitlines())
+        file_lines = [ln.split(None, 1)[1] for ln in plan_part.splitlines()
+                      if ln.strip().startswith("File ")]  # fmt: skip
+        assert file_lines == paths
+        assert "     Change     chmod 700 (currently 755)" in plan_part
+        assert "     Status     opt-in: add with --only uv-config" in plan_part
+        assert "  9  uv-config" in plan_part
+
+
+def test_user_reported_width_uses_blocks(home: Path) -> None:
+    """At 115 columns the 7-column table would split ~/.config/uv/uv.toml."""
+    text = _layout_text(home, 115)
+    assert "     File       ~/.config/uv/uv.toml" in text
+    assert "uv.t\n" not in text
+
+
+def test_wide_terminal_keeps_the_table(home: Path) -> None:
+    text = _layout_text(home, 220)
+    header = next(line for line in text.splitlines() if "Reversible" in line)
+    assert header.split() == ["#", "ID", "File", "Change", "Why", "Reversible", "Status"]
+
+
+def test_already_in_place(home: Path) -> None:
+    (home / ".npmrc").write_text((home / ".npmrc").read_text() + "ignore-scripts=true\n")
+    (home / ".config/pip/pip.conf").write_text("[global]\nuploaded-prior-to = P14D\n")
+    (home / ".yarnrc.yml").write_text('npmMinimalAgeGate: "3d"\n')
+    _, _, plan = _plan(home)
+    in_place = [(i.key, i.text) for i in plan.in_place]
+    assert ("npm-config", "ignore-scripts already enabled in ~/.npmrc") in in_place
+    assert ("pip-config", "uploaded-prior-to already set in ~/.config/pip/pip.conf") in in_place
+    assert (
+        "yarn-config",
+        "enableScripts already off in ~/.yarnrc.yml",
+    ) in in_place
+    assert ("yarn-config", "npmMinimalAgeGate already set in ~/.yarnrc.yml") in in_place
+    assert ("perm:~/.ssh", "already 700") in in_place
+    assert any(k == "perm" and "credential files are already readable only by you" in t
+               for k, t in in_place)  # fmt: skip
+    npm = next(a for a in plan.actions if a.key == "npm-config")
+    assert npm.change == "set min-release-age=7"
+    assert not [a for a in plan.actions if a.key in {"pip-config", "yarn-config"}]
+    text = _plain(_cli("harden", "--home", str(home)))
+    section = text.split("Already in place", 1)[1].split("Advice (not automated)")[0]
+    assert "npm-config: ignore-scripts already enabled in ~/.npmrc" in section
+
+
+def test_everything_in_place_still_explains(home: Path) -> None:
+    _cli("harden", "--home", str(home), "--apply", answers="a\n")
+    text = _plain(_cli("harden", "--home", str(home), "--only", "uv-config"))
+    assert "Already in place" in text
+    for line in (
+        "npm-config: ignore-scripts already enabled in ~/.npmrc",
+        "npm-config: min-release-age already 7 days or more in ~/.npmrc",
+        "pnpm-config: dangerouslyAllowAllBuilds already off in ~/.config/pnpm/config.yaml",
+        "perm:~/.aws: already 700",
+    ):
+        assert line in text, line
+
+
+def test_version_gated_settings_are_not_in_place(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(harden_mod, "find_tools", fake_tools(tmp_path / "bin", {"npm": "10.9.4"}))
+    (home / ".npmrc").write_text("ignore-scripts=true\n")
+    _, _, plan = _plan(home)
+    texts = [i.text for i in plan.in_place if i.key == "npm-config"]
+    assert texts == ["ignore-scripts already enabled in ~/.npmrc"]

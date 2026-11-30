@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 
 from rich import box
+from rich.cells import cell_len
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
@@ -35,35 +36,44 @@ NO_KEYCHAIN = (
 )
 
 
+#: Narrowest the Change and Why columns may get; they wrap at spaces.
+PROSE_MIN = 16
+#: Narrowest the Reversible and Status columns may get.
+LABEL_MIN = 12
+_GAP = 2  # space between table columns
+
+
+def table_width_needed(actions: Sequence[Action], view: PathView, show_status: bool) -> int:
+    """Terminal width the plan table needs to keep every ID and path on one line."""
+    widths = [
+        max(cell_len(str(a.id)) for a in actions),
+        max(max(cell_len(a.key) for a in actions), len("ID")),
+        max(max(cell_len(view.show(a.path)) for a in actions), len("File")),
+        PROSE_MIN,
+        PROSE_MIN,
+        LABEL_MIN,
+    ]
+    if show_status:
+        widths.append(LABEL_MIN)
+    return sum(widths) + _GAP * (len(widths) - 1)
+
+
 def render_plan(
     plan: Plan, view: PathView, console: Console, selected: Sequence[Action] | None = None
 ) -> None:
-    """Print the plan. With ``selected``, unselected actions are marked as skipped."""
+    """Print the plan. With ``selected``, unselected actions are marked as skipped.
+
+    A table on terminals wide enough to keep every ID and path whole; otherwise
+    one block per action, with each field on its own line.
+    """
     chosen = {a.id for a in (plan.actions if selected is None else selected)}
     show_status = len(chosen) < len(plan.actions)
     if plan.actions:
-        table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
-        table.add_column("#", justify="right", no_wrap=True)
-        # IDs, paths and changes wrap; they are never cut short with an ellipsis.
-        for column in ("ID", "File", "Change", "Why"):
-            table.add_column(column, overflow="fold")
-        table.add_column("Reversible", overflow="fold")
-        if show_status:
-            table.add_column("Status", overflow="fold")
-        for action in plan.actions:
-            row: list[str | Text] = [
-                str(action.id),
-                Text(action.key, style="bold"),
-                Text(view.show(action.path)),
-                Text(action.change),
-                Text(action.reason),
-                _reversible(action),
-            ]
-            if show_status:
-                row.append(_status(action, action.id in chosen))
-            table.add_row(*row)
         console.print(Text("Plan", style="bold"))
-        console.print(table)
+        if console.width >= table_width_needed(plan.actions, view, show_status):
+            _plan_table(plan.actions, view, console, chosen, show_status)
+        else:
+            _plan_blocks(plan.actions, view, console, chosen, show_status)
         noted = [a for a in plan.actions if a.note]
         if noted:
             console.print(Text("\nTrade-offs and how to opt back in", style="bold"))
@@ -71,10 +81,70 @@ def render_plan(
                 console.print(Text.assemble("  ", (action.key, "bold"), f": {action.note}"))
     else:
         console.print("Nothing to change: permissions, settings and history are already in order.")
+    if plan.in_place:
+        console.print(Text("\nAlready in place", style="bold"))
+        for done in plan.in_place:
+            console.print(Text.assemble("  ", (done.key, "bold"), f": {done.text}"))
     if plan.advice:
         console.print(Text("\nAdvice (not automated)", style="bold"))
         for item in plan.advice:
             console.print(Text.assemble("  ", (item.title, "bold"), f": {item.text}"))
+
+
+def _plan_table(
+    actions: Sequence[Action],
+    view: PathView,
+    console: Console,
+    chosen: set[int],
+    show_status: bool,
+) -> None:
+    table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
+    table.add_column("#", justify="right", no_wrap=True)
+    # IDs and paths never wrap: the table is used only when they fit.
+    table.add_column("ID", no_wrap=True)
+    table.add_column("File", no_wrap=True)
+    table.add_column("Change", min_width=PROSE_MIN, ratio=1)
+    table.add_column("Why", min_width=PROSE_MIN, ratio=1)
+    table.add_column("Reversible", min_width=LABEL_MIN)
+    if show_status:
+        table.add_column("Status", min_width=LABEL_MIN)
+    for action in actions:
+        row: list[str | Text] = [
+            str(action.id),
+            Text(action.key, style="bold"),
+            Text(view.show(action.path)),
+            Text(action.change),
+            Text(action.reason),
+            _reversible(action),
+        ]
+        if show_status:
+            row.append(_status(action, action.id in chosen))
+        table.add_row(*row)
+    console.print(table)
+
+
+def _plan_blocks(
+    actions: Sequence[Action],
+    view: PathView,
+    console: Console,
+    chosen: set[int],
+    show_status: bool,
+) -> None:
+    """One block per action. Long values continue on the next terminal line;
+    honeyjar never splits a path or ID itself."""
+    for action in actions:
+        console.print(Text.assemble(f"{action.id:>3}  ", (action.key, "bold")))
+        fields: list[tuple[str, str | Text]] = [
+            ("File", view.show(action.path)),
+            ("Change", action.change),
+            ("Why", action.reason),
+            ("Reversible", _reversible(action)),
+        ]
+        if show_status:
+            fields.append(("Status", _status(action, action.id in chosen)))
+        for name, value in fields:
+            console.print(Text.assemble(f"     {name:<11}", value), overflow="ignore", crop=False)
+        console.print()
 
 
 def _status(action: Action, chosen: bool) -> Text:
