@@ -176,7 +176,7 @@ class MemoryStore:
         try:
             return self.items[account]
         except KeyError:
-            raise KeychainError(f"no backup key for {account}") from None
+            raise KeychainError(f"no item {account}") from None
 
     def delete(self, account: str) -> None:
         self.items.pop(account, None)
