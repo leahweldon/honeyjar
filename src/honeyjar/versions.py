@@ -74,12 +74,14 @@ def developer_dir() -> Path | None:
     return path if result.returncode == 0 and path.is_dir() else None
 
 
-def _usable(path: str) -> bool:
+def _usable(path: str, platform: str | None = None) -> bool:
     """False for Apple's /usr/bin stubs when the developer tools are missing.
 
     Running such a stub would open a dialog offering to install them.
+    ``platform`` is a parameter, not a ``sys.platform`` check, so the macOS
+    branch type-checks on every OS.
     """
-    if sys.platform != "darwin" or path not in APPLE_SHIMS:
+    if (platform or sys.platform) != "darwin" or path not in APPLE_SHIMS:
         return True
     tools = developer_dir()
     return tools is not None and (tools / "usr/bin" / Path(path).name).exists()
