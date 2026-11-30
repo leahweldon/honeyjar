@@ -32,6 +32,13 @@ promises:
   `--apply`, then it asks before each change, and every change can be undone
   with `honeyjar undo`. See [docs/hardening.md](docs/hardening.md).
 
+- **Decoys hold no real secrets.** `tripwire plant` generates decoy values at
+  run time and writes them only into the decoy files. The registry and the
+  alert log under `~/.honeyjar/tripwire/` (mode 0600) hold IDs, paths and
+  keyed fingerprints, never values. A canarytokens.org key you plant is
+  treated the same way. `tripwire test` runs a child process that only reads
+  the decoys and prints counts; it has no network code and writes nothing.
+
 A breach of any of these promises is a security bug.
 
 ## Fingerprint key
