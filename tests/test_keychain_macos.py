@@ -87,7 +87,7 @@ def test_store_round_trip(temp_keychain: Path) -> None:
     store.put(account, secret[::-1])  # -U updates in place
     assert store.get(account) == secret[::-1]
     store.delete(account)
-    with pytest.raises(KeychainError, match="no backup key"):
+    with pytest.raises(KeychainError, match="no item"):
         store.get(account)
     # The default keychains (including login) never saw the item.
     found = _security(["find-generic-password", "-s", keychain.SERVICE, "-a", account])
@@ -125,3 +125,36 @@ def test_harden_apply_and_undo_with_real_keychain(
     assert _tree(fake_home) == original
     found = _security(["find-generic-password", "-s", keychain.SERVICE, "-a", run_id])
     assert found.returncode == NOT_FOUND
+
+
+@pytest.mark.skipif(
+    os.environ.get("CI") != "true",
+    reason="CI only: on a desktop session the protected read opens a confirmation dialog",
+)
+def test_protected_items_are_not_read_silently(
+    temp_keychain: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``-T ""`` no application is trusted, so `security -w` cannot read silently.
+
+    CI has no one to answer the dialog: the read either fails at once (user
+    interaction not allowed) or waits until the timeout. Both count as "not
+    silent"; what matters is that the value is never returned.
+    """
+    monkeypatch.setattr(keychain, "_TIMEOUT", 10)
+    account = f"test-{secrets.token_hex(4)}"
+    secret = secrets.token_bytes(16)
+
+    open_store = MacKeychain(temp_keychain, service="honeyjar-test-open", protect=False)
+    open_store.put(account, secret)
+    assert open_store.get(account) == secret  # unprotected: the creating app reads silently
+
+    protected = MacKeychain(temp_keychain, service="honeyjar-test-protected")
+    protected.put(account, secret)
+    with pytest.raises(KeychainError, match=r"timed out|could not read"):
+        protected.get(account)
+    # The item exists; only reading its value needs confirmation.
+    found = _security(["find-generic-password", "-s", "honeyjar-test-protected", "-a", account,
+                       str(temp_keychain)])  # fmt: skip
+    assert found.returncode == 0
+    protected.delete(account)
+    open_store.delete(account)
