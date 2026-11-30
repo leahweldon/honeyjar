@@ -37,7 +37,7 @@ from honeyjar.tripwire.core import plant, remove, to_actions
 from honeyjar.tripwire.decoys import KINDS, plan_decoys, read_canary
 from honeyjar.tripwire.registry import Registry, RegistryError
 from honeyjar.tripwire.sources import atime_works
-from honeyjar.tripwire.ui import SERVICE_NAME, alert_line, systemd_unit
+from honeyjar.tripwire.ui import BACKENDS, SERVICE_NAME, alert_line, systemd_unit
 from honeyjar.tripwire.ui import render_plan as render_tripwire_plan
 from honeyjar.tripwire.ui import render_status as render_tripwire_status
 from honeyjar.vault import Vault, VaultError, check_env, check_name, env_name
@@ -509,7 +509,10 @@ def tripwire_remove(
         console.print("No decoys to remove.")
         return
     for decoy in decoys:
-        console.print(f"  {escape(decoy.id)} ({escape(view.show(decoy.file(ctx.home)))})")
+        shown = view.show(decoy.file(ctx.home))
+        console.print(
+            f"  {escape(decoy.id)}" + ("" if shown in decoy.id else f" in {escape(shown)}")
+        )
     if not apply:
         console.print(
             "Dry run: nothing was removed. Remove with `honeyjar tripwire remove --apply`."
@@ -549,7 +552,12 @@ def tripwire_check(home: HomeOption = None, no_notify: NotifyOption = False) -> 
     real = [a for a in alerts if a.ignored is None]
     for alert in alerts:
         console.print(Text(f"  {alert_line(alert)}", style="red" if alert in real else "dim"))
-    if not real:
+    if real:
+        console.print(
+            "A decoy was touched. If it was not you, assume your real credentials were read "
+            "too: rotate them, starting with the ones in the same places (docs/tripwire.md)."
+        )
+    else:
         console.print("No decoy reads since the last check.")
     if not atime_works(ctx.home):
         err_console.print("[yellow]Warning:[/yellow] reading a file does not update its access "
@@ -604,7 +612,7 @@ def tripwire_test(home: HomeOption = None, no_notify: NotifyOption = False) -> N
     finally:
         if source is not None:
             source.close()
-    console.print(f"Detection: {report.backend}")
+    console.print(f"Detection: {BACKENDS.get(report.backend, report.backend)}")
     console.print(report.worm_output)
     for decoy_id, count in report.counts.items():
         mark = "[green]alert[/green]" if count == 1 else f"[red]{count} alerts[/red]"

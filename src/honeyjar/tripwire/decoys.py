@@ -116,11 +116,11 @@ def _aws(home: Path, key: bytes, canary: Canary | None) -> PlannedDecoy | str:
     if canary is None:
         key_id, secret = tokens.aws_key_pair(key)
         kind, reason = "aws-profile", "AWS keys are the first thing credential stealers try"
-        note = "Not watched (the AWS CLI reads this file); bait only."
+        note = "The AWS CLI uses a named profile only when asked for it."
     else:
         key_id, secret = canary.access_key_id, canary.secret_access_key
         kind, reason = "canary-aws", "canarytokens.org emails you when these keys are used"
-        note = "Not watched locally; canarytokens.org alerts when the keys are used."
+        note = "Alerts can take 2 to 30 minutes, through AWS logging."
     block = f"[{profile}]\naws_access_key_id = {key_id}\naws_secret_access_key = {secret}\n"
     return PlannedDecoy(
         id=f"{kind}:{profile}", kind=kind, path=path, whole_file=False,
@@ -148,8 +148,7 @@ def _npm(home: Path, key: bytes) -> PlannedDecoy | str:
         reason="npm tokens let a worm publish poisoned versions of your packages",
         detail=f"@{scope} {host}", content=block.encode(), values=(token,),
         creates=not path.exists(),
-        note=f"Not watched (npm reads this file); bait only. Packages in @{scope} would "
-        f"install from https://{host}/, which does not exist.",
+        note=f"Packages in @{scope} would install from https://{host}/, which does not exist.",
     )  # fmt: skip
 
 
@@ -164,7 +163,7 @@ def _token_file(home: Path, key: bytes) -> PlannedDecoy | str:
         whole_file=True, change="create a GitHub-token file", detail=tool,
         reason="harvesters grep config folders for ghp_ tokens",
         content=f"{token}\n".encode(), values=(token,), creates=True,
-        note="Watched. No real tool uses this folder.",
+        note="No real tool uses this folder.",
     )  # fmt: skip
 
 
@@ -191,7 +190,7 @@ def _dotenv(home: Path, key: bytes) -> PlannedDecoy | str:
         change="create a production .env in a new project folder", detail=name,
         reason="harvesters search home folders for .env files",
         content=content.encode(), values=(db_password, stripe, key_id, secret), creates=True,
-        note="Watched. Tools that search parent folders for .env never look in a sibling folder.",
+        note="Tools that search parent folders for .env never look in a sibling folder.",
     )  # fmt: skip
 
 

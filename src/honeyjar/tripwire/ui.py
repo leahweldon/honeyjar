@@ -17,6 +17,7 @@ from honeyjar.tripwire.decoys import PlannedDecoy
 from honeyjar.tripwire.registry import Decoy
 
 RECENT_ALERTS = 10
+BACKENDS = {"inotify": "inotify (live events)", "atime": "access times", "fake": "test events"}
 EVENTS = {
     "open": "opened (inotify)",
     "read": "read (inotify)",
