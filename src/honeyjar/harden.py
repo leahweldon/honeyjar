@@ -9,8 +9,11 @@ recorded as pending, written atomically and then marked applied, so
 
 from __future__ import annotations
 
+import contextlib
 import os
+import shutil
 import stat
+import sys
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -22,9 +25,9 @@ from honeyjar.advice import advice_for
 from honeyjar.backup import BackupError, Backups, Entry, Run
 from honeyjar.detectors.base import ScanContext, SourceFile
 from honeyjar.detectors.history import HistoryDetector
-from honeyjar.files import UnsafePathError, atomic_write, write_private
+from honeyjar.files import UnsafePathError, atomic_create, atomic_write, write_private
 from honeyjar.models import PathView, ScanResult
-from honeyjar.settings import TOOLS
+from honeyjar.settings import CREATED_HEADER, TOOLS
 
 #: Folders that hold credentials and should be private to their owner.
 CREDENTIAL_DIRS = (
@@ -35,6 +38,11 @@ DIR_MODE = 0o700
 FILE_MODE = 0o600
 
 ContentEdit = Callable[[bytes], bytes]
+
+
+def find_tool(command: str) -> str | None:
+    """Path of an installed command, or None. Tests replace this."""
+    return shutil.which(command)
 
 
 class Kind(StrEnum):
@@ -56,10 +64,14 @@ class Action:
     planned_hash: str | None = None
     #: Trade-offs and how to opt back in, shown with the action.
     note: str | None = None
+    #: How the change reads once done ("removed 2 lines"), if it differs from ``change``.
+    done: str | None = None
+    #: The action creates a new file (undo deletes it) instead of editing one.
+    creates: bool = False
 
     @property
     def needs_backup(self) -> bool:
-        return self.edit is not None
+        return self.edit is not None and not self.creates
 
     @property
     def undo(self) -> str:
@@ -148,7 +160,21 @@ def _line_list(indexes: list[int]) -> str:
     return shown + (", …" if len(indexes) > 6 else "")
 
 
-def build_plan(result: ScanResult, ctx: ScanContext, hasher: Callable[[bytes], str]) -> Plan:
+def _constant(data: bytes) -> ContentEdit:
+    def edit(_old: bytes) -> bytes:
+        return data
+
+    return edit
+
+
+def build_plan(
+    result: ScanResult,
+    ctx: ScanContext,
+    hasher: Callable[[bytes], str],
+    *,
+    platform: str | None = None,
+) -> Plan:
+    platform = platform or sys.platform
     home = ctx.home
     view = PathView(home, ctx.real_home)
     actions: list[Action] = []
@@ -161,7 +187,7 @@ def build_plan(result: ScanResult, ctx: ScanContext, hasher: Callable[[bytes], s
     for rel in CREDENTIAL_DIRS:
         folder = home / rel
         if folder.is_dir() and not folder.is_symlink() and (mode := _mode(folder)) & 0o077:
-            add(Kind.PERMISSIONS, folder, f"chmod 700 (now {mode:03o})",
+            add(Kind.PERMISSIONS, folder, f"chmod 700 (currently {mode:03o})",
                 f"credential folder is {_exposure(mode)}", target_mode=DIR_MODE)  # fmt: skip
     outside: set[str] = set()
     linked: set[str] = set()
@@ -173,7 +199,7 @@ def build_plan(result: ScanResult, ctx: ScanContext, hasher: Callable[[bytes], s
             linked.add(view.show(path))
             continue
         if path.is_file() and (mode := _mode(path)) & 0o077:
-            add(Kind.PERMISSIONS, path, f"chmod 600 (now {mode:03o})",
+            add(Kind.PERMISSIONS, path, f"chmod 600 (currently {mode:03o})",
                 f"credential file is {_exposure(mode)}", target_mode=FILE_MODE)  # fmt: skip
     if outside:
         advice.append(AdviceItem(
@@ -188,7 +214,8 @@ def build_plan(result: ScanResult, ctx: ScanContext, hasher: Callable[[bytes], s
             "files these point to: " + ", ".join(sorted(linked)),
         ))  # fmt: skip
 
-    # Package-manager settings, only for tools that are configured.
+    # Package-manager settings: edit existing user configs; create one for tools
+    # that are installed but have none. Tools that are not installed are skipped.
     for tool in TOOLS:
         for rel in tool.paths:
             path = home / rel
@@ -216,6 +243,15 @@ def build_plan(result: ScanResult, ctx: ScanContext, hasher: Callable[[bytes], s
                     f"{tool.tool}: {tool.reason}", edit=_settings_edit(tool.edit),
                     planned_hash=hasher(data), note=tool.note)  # fmt: skip
             break
+        else:
+            if any(find_tool(command) for command in tool.commands):
+                path = home / tool.create_path(home, platform)
+                content, changes = tool.edit(CREATED_HEADER)
+                listed = ", ".join(changes)
+                add(Kind.SETTINGS, path, f"creates file with {listed}",
+                    f"{tool.tool} is installed but has no user config: {tool.reason}",
+                    edit=_constant(content.encode("utf-8")), creates=True, note=tool.note,
+                    done=f"created with {listed}")  # fmt: skip
 
     # Shell history: lines that contain detected secrets.
     history_files = sorted({f.path for f in result.findings if f.source == "history"})
@@ -226,9 +262,11 @@ def build_plan(result: ScanResult, ctx: ScanContext, hasher: Callable[[bytes], s
         lines = history_lines(data, path, ctx)
         if lines:
             noun = "line" if len(lines) == 1 else "lines"
-            add(Kind.HISTORY, path, f"remove {len(lines)} {noun} ({_line_list(lines)})",
+            shown_lines = f"{len(lines)} {noun} ({_line_list(lines)})"
+            add(Kind.HISTORY, path, f"remove {shown_lines}",
                 "shell history keeps secrets typed on the command line",
-                edit=_history_edit(path, ctx), planned_hash=hasher(data))  # fmt: skip
+                edit=_history_edit(path, ctx), planned_hash=hasher(data),
+                done=f"removed {shown_lines}")  # fmt: skip
 
     advice += _advice(result, ctx, bool(history_files))
     return Plan(actions, advice, result)
@@ -291,8 +329,13 @@ def select(actions: Sequence[Action], only: str | None) -> list[Action]:
 @dataclass
 class ApplyResult:
     run: Run | None
-    applied: list[Action] = field(default_factory=list)
+    #: Each applied action with what was done ("chmod 700 (was 755)").
+    applied: list[tuple[Action, str]] = field(default_factory=list)
     skipped: list[tuple[Action, str]] = field(default_factory=list)
+
+
+class _Skip(Exception):  # noqa: N818 - control flow, not an error
+    """An action was not applied; the message says why."""
 
 
 def _reason(exc: Exception) -> str:
@@ -309,14 +352,11 @@ def apply_actions(
         try:
             if outcome.run is None:
                 outcome.run = backups.start_run(now)
-            done = _apply_one(action, ctx, backups, outcome.run)
+            outcome.applied.append((action, _apply_one(action, ctx, backups, outcome.run)))
+        except _Skip as skip:
+            outcome.skipped.append((action, str(skip)))
         except (OSError, BackupError) as exc:
             outcome.skipped.append((action, _reason(exc)))
-            continue
-        if done is None:
-            outcome.applied.append(action)
-        else:
-            outcome.skipped.append((action, done))
     if outcome.run is not None and not outcome.run.entries:
         _discard(outcome.run)
         outcome.run = None
@@ -329,42 +369,85 @@ def _discard(run: Run) -> None:
     run.directory.rmdir()
 
 
-def _apply_one(action: Action, ctx: ScanContext, backups: Backups, run: Run) -> str | None:
-    """Apply one action. Returns None on success or the reason it was skipped."""
+def _apply_one(action: Action, ctx: ScanContext, backups: Backups, run: Run) -> str:
+    """Apply one action and return what was done. Raises _Skip if it was not applied."""
     path = action.path
     rel = path.relative_to(ctx.home).as_posix()
+    if action.creates:
+        return _create(action, ctx.home, rel, backups, run)
     if path.is_symlink():
-        return "is a symlink"
+        raise _Skip("is a symlink")
     current_mode = _mode(path)
     if action.kind is Kind.PERMISSIONS:
         assert action.target_mode is not None  # noqa: S101 - set for every permission action
         if current_mode == action.target_mode:
-            return "already done"
+            raise _Skip("already done")
         entry = Entry(len(run.entries), rel, action.kind.value, action.change,
                       current_mode, action.target_mode)  # fmt: skip
         run.entries.append(entry)
         run.save()
         path.chmod(action.target_mode)
+        result = f"chmod {action.target_mode:o} (was {current_mode:03o})"
     else:
         assert action.edit is not None  # noqa: S101 - set for every content action
         data = path.read_bytes()
         if backups.hash(data) != action.planned_hash:
-            return "changed since the plan was made; run honeyjar harden again"
+            raise _Skip("changed since the plan was made; run honeyjar harden again")
         new = action.edit(data)
         if new == data:
-            return "already done"
+            raise _Skip("already done")
         entry = Entry(len(run.entries), rel, action.kind.value, action.change, current_mode,
                       current_mode, backups.hash(data), backups.hash(new))  # fmt: skip
         backups.store_original(run, entry, data)
         run.entries.append(entry)
         run.save()
         atomic_write(path, new)
+        result = action.done or action.change
     entry.state = "applied"
     run.save()
-    return None
+    return result
 
 
 # --- undo --------------------------------------------------------------------
+
+
+def _create(action: Action, home: Path, rel: str, backups: Backups, run: Run) -> str:
+    path = action.path
+    if os.path.lexists(path):
+        raise _Skip("already exists now; run honeyjar harden again")
+    missing: list[Path] = []
+    for parent in Path(rel).parents:
+        folder = home / parent
+        if folder == home:
+            break
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            raise _Skip(f"~/{parent.as_posix()} is a symlink or not a folder")
+        if not folder.exists():
+            missing.append(folder)
+    missing.reverse()
+    assert action.edit is not None  # noqa: S101 - set for every create action
+    data = action.edit(b"")
+    entry = Entry(len(run.entries), rel, action.kind.value, action.change, 0, 0o600,
+                  applied_hash=backups.hash(data), created=True,
+                  created_dirs=[m.relative_to(home).as_posix() for m in missing])  # fmt: skip
+    run.entries.append(entry)
+    run.save()
+    for folder in missing:
+        folder.mkdir(mode=0o700)
+    atomic_create(path, data, mode=0o600)
+    entry.state = "applied"
+    run.save()
+    return action.done or action.change
+
+
+def undo_message(entry: Entry) -> str:
+    """What undoing ``entry`` did, e.g. "restored ~/.docker to 755"."""
+    shown = f"~/{entry.path}"
+    if entry.created:
+        return f"deleted {shown}, which honeyjar created"
+    if entry.backup is None:
+        return f"restored {shown} to {entry.original_mode:03o}"
+    return f"restored {shown} from its backup"
 
 
 @dataclass
@@ -407,6 +490,15 @@ def _undo_one(entry: Entry, run: Run, home: Path, backups: Backups, *, force: bo
     exists = os.path.lexists(path)
     if exists and path.is_symlink():
         return "is now a symlink"
+    if entry.created:
+        if exists:
+            if backups.hash(path.read_bytes()) != entry.applied_hash and not force:
+                return "changed since honeyjar created it; use --force to delete it anyway"
+            path.unlink()
+        for folder in reversed(entry.created_dirs):
+            with contextlib.suppress(OSError):  # keep folders that are no longer empty
+                (home / folder).rmdir()
+        return None
     if entry.backup is None:
         if not exists:
             return "no longer exists"

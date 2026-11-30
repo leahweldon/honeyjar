@@ -55,13 +55,14 @@ def render_table(
     shown = visible(result, min_risk)
     if shown:
         table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
-        table.add_column("Source", no_wrap=True)
+        table.add_column("Source")
         table.add_column("Risk", no_wrap=True)
         table.add_column("Type")
-        table.add_column("Location", overflow="fold")
-        table.add_column("Secret", no_wrap=True)
+        # Paths wrap and are never cut short; they get the most flexible width.
+        table.add_column("Location", overflow="fold", ratio=2, min_width=12)
+        table.add_column("Secret", overflow="fold")
         # Only Reason flexes, so the other columns keep their natural width.
-        table.add_column("Reason", ratio=1, min_width=16)
+        table.add_column("Reason", ratio=1, min_width=10)
         for index, (source, group) in enumerate(groupby(shown, key=lambda f: f.source)):
             if index:
                 table.add_section()

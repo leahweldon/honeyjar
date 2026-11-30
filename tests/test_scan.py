@@ -18,7 +18,7 @@ from honeyjar.models import Risk, ScanResult
 from honeyjar.output import summary_line
 from honeyjar.scanner import run_scan
 from tests.conftest import PlantedIdentifier, PlantedSecret
-from tests.helpers import fp, write_files
+from tests.helpers import column_cells, fp, write_files
 
 runner = CliRunner()
 
@@ -254,3 +254,13 @@ def test_relative_home_is_shown_as_typed(fake_home: Path, monkeypatch: pytest.Mo
     assert f"Scanned {fake_home.name} (shown as ~)" in text
     assert str(fake_home) not in text
     assert result.exit_code == 1
+
+
+def test_scan_table_never_truncates_paths(tmp_path: Path) -> None:
+    rel = "projects/a-rather-long-project-name/services/payments-api/config/.env.production"
+    home = write_files(tmp_path / "home", {rel: "API_KEY=FAKE-long-path-0001\n"})
+    for width in ("100", "70"):
+        result = runner.invoke(app, ["scan", "--home", str(home)], env={"COLUMNS": width})
+        table = _plain(result).split("\n1 finding in", 1)[0]
+        cells = column_cells(table, "Location", "Secret", "Risk")
+        assert cells == [f"~/{rel}:1"]

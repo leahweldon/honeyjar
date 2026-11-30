@@ -13,7 +13,15 @@ from rich.text import Text
 from honeyjar import keychain, snapshots
 from honeyjar.backup import RETENTION_DAYS, BackupError, Backups, Run, delete_run, list_runs
 from honeyjar.detectors.base import ScanContext
-from honeyjar.harden import Action, Plan, apply_actions, build_plan, select, undo_run
+from honeyjar.harden import (
+    Action,
+    Plan,
+    apply_actions,
+    build_plan,
+    select,
+    undo_message,
+    undo_run,
+)
 from honeyjar.models import PathView, ScanResult
 from honeyjar.scanner import run_scan
 
@@ -29,8 +37,12 @@ NO_KEYCHAIN = (
 def render_plan(plan: Plan, view: PathView, console: Console) -> None:
     if plan.actions:
         table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
-        for column in ("#", "Action", "File", "Change", "Why", "Reversible"):
-            table.add_column(column, justify="right" if column == "#" else "left")
+        table.add_column("#", justify="right", no_wrap=True)
+        table.add_column("Action", no_wrap=True)
+        # Paths and changes wrap; they are never cut short with an ellipsis.
+        for column in ("File", "Change", "Why"):
+            table.add_column(column, overflow="fold")
+        table.add_column("Reversible", overflow="fold")
         for action in plan.actions:
             table.add_row(
                 str(action.id),
@@ -38,7 +50,7 @@ def render_plan(plan: Plan, view: PathView, console: Console) -> None:
                 Text(view.show(action.path)),
                 Text(action.change),
                 Text(action.reason),
-                "yes, backed up" if action.needs_backup else "yes",
+                _reversible(action),
             )
         console.print(Text("Plan", style="bold"))
         console.print(table)
@@ -53,6 +65,12 @@ def render_plan(plan: Plan, view: PathView, console: Console) -> None:
         console.print(Text("\nAdvice (not automated)", style="bold"))
         for item in plan.advice:
             console.print(Text.assemble("  ", (item.title, "bold"), f": {item.text}"))
+
+
+def _reversible(action: Action) -> str:
+    if action.creates:
+        return "yes, undo deletes it"
+    return "yes, backed up" if action.needs_backup else "yes"
 
 
 def confirm(actions: Sequence[Action], view: PathView, ask: Ask) -> list[Action]:
@@ -127,8 +145,8 @@ def run_harden(
     after_result = run_scan(ctx)
     after, _ = snapshots.save(after_result)
 
-    for action in outcome.applied:
-        console.print(Text(f"  applied #{action.id}: {view.show(action.path)} {action.change}"))
+    for action, done in outcome.applied:
+        console.print(Text(f"  applied #{action.id}: {view.show(action.path)} {done}"))
     for action, reason in outcome.skipped:
         console.print(
             Text(f"  skipped #{action.id}: {view.show(action.path)} ({reason})", style="yellow")
@@ -223,7 +241,7 @@ def run_undo(ctx: ScanContext, ref: str | None, *, force: bool, console: Console
     backups = Backups(ctx.home, ctx.key or b"", store)
     outcome = undo_run(run, ctx.home, backups, force=force)
     for entry in outcome.restored:
-        console.print(Text(f"  restored ~/{entry.path} ({entry.change})"))
+        console.print(Text(f"  {undo_message(entry)}"))
     for entry, reason in outcome.refused:
         console.print(Text(f"  not restored ~/{entry.path}: {reason}", style="yellow"))
     if outcome.refused:

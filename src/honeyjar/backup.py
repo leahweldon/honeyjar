@@ -64,6 +64,8 @@ class Entry:
     applied_hash: str | None = None
     backup: str | None = None  # file name under files/
     state: str = "pending"  # pending -> applied -> restored
+    created: bool = False  # honeyjar created the file; undo deletes it
+    created_dirs: list[str] = field(default_factory=list)  # folders created for it, outermost first
 
 
 @dataclass

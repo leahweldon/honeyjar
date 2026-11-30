@@ -155,6 +155,13 @@ def test_pnpm_config() -> None:
     assert edit_pnpm_config("")[0] == f"minimumReleaseAge: {PNPM_MINUTES}\n"
 
 
+def test_yaml_keeps_comment_only_files() -> None:
+    edited, _ = edit_pnpm_config("# just a comment\n# and another\n")
+    assert edited == f"# just a comment\n# and another\nminimumReleaseAge: {PNPM_MINUTES}\n"
+    assert edit_yarnrc("# note")[0] == "# note\nnpmMinimalAgeGate: 1w\n"
+    assert edit_pnpm_config(edited)[1] == []
+
+
 def test_yaml_must_be_a_mapping() -> None:
     with pytest.raises(ValueError, match="mapping"):
         edit_pnpm_config("- a\n- b\n")

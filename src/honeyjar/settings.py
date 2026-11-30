@@ -12,6 +12,7 @@ import io
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import tomlkit
@@ -20,6 +21,7 @@ from ruamel.yaml.comments import CommentedMap
 from tomlkit.items import Table
 
 COOLDOWN_DAYS = 7
+CREATED_HEADER = "# Created by honeyjar harden; `honeyjar undo` deletes this file.\n"
 
 Edit = Callable[[str], tuple[str, list[str]]]
 
@@ -35,6 +37,21 @@ class ToolSettings:
     trade_off: str = ""
     #: How to opt a project or package back in, shown next to the action.
     opt_in: str = ""
+    #: Commands that show the tool is installed (looked up on PATH).
+    commands: tuple[str, ...] = ()
+
+    def create_path(self, home: Path, platform: str) -> str:
+        """Where to create the per-user config when the tool has none."""
+        if self.tool == "pnpm":
+            return self.paths[0] if platform == "darwin" else self.paths[1]
+        if self.tool == "pip" and platform == "darwin":
+            # pip uses ~/Library/Application Support/pip only if that folder exists.
+            return (
+                self.paths[1]
+                if (home / "Library/Application Support/pip").is_dir()
+                else self.paths[0]
+            )
+        return self.paths[0]
 
     @property
     def note(self) -> str:
@@ -164,8 +181,11 @@ def _yaml_edit(text: str, apply: Callable[[dict[Any, Any]], list[str]]) -> tuple
     yaml = YAML()
     yaml.preserve_quotes = True
     data: Any = yaml.load(text) if text.strip() else None
+    # A file with only comments loads as None; keep those comments in front.
+    prefix = ""
     if data is None:
         data = CommentedMap()
+        prefix = text if text.endswith("\n") or not text else text + "\n"
     if not isinstance(data, dict):
         raise ValueError("top level is not a mapping")
     changes = apply(data)
@@ -173,7 +193,7 @@ def _yaml_edit(text: str, apply: Callable[[dict[Any, Any]], list[str]]) -> tuple
         return text, []
     out = io.StringIO()
     yaml.dump(data, out)
-    return out.getvalue(), changes
+    return prefix + out.getvalue(), changes
 
 
 def _yarn(data: dict[Any, Any]) -> list[str]:
@@ -247,6 +267,7 @@ TOOLS: Sequence[ToolSettings] = (
         opt_in="one install: `npm install --ignore-scripts=false`; one package: "
         "`npm rebuild <pkg> --ignore-scripts=false`; one project: `ignore-scripts=false` in its "
         ".npmrc; skip the cooldown for some packages: `min-release-age-exclude[]=<pkg or glob>`",
+        commands=("npm",),
     ),
     ToolSettings(
         "pnpm",
@@ -258,6 +279,7 @@ TOOLS: Sequence[ToolSettings] = (
         opt_in="`pnpm approve-builds <pkg>`, or `allowBuilds: {<pkg>: true}` in "
         "pnpm-workspace.yaml (pnpm 11; pnpm 10 used `onlyBuiltDependencies`); skip the cooldown: "
         "`minimumReleaseAgeExclude: [<pkg>]`",
+        commands=("pnpm",),
     ),
     ToolSettings(
         "yarn", (".yarnrc.yml",), edit_yarnrc,
@@ -268,6 +290,7 @@ TOOLS: Sequence[ToolSettings] = (
         opt_in='`"dependenciesMeta": {"<pkg>": {"built": true}}` in the root package.json; '
         "exempt from the age gate: `npmPreapprovedPackages: [<pkg or glob>]` in the project's "
         ".yarnrc.yml",
+        commands=("yarn",),
     ),
     ToolSettings(
         "bun", (".bunfig.toml",), edit_bunfig,
@@ -276,6 +299,7 @@ TOOLS: Sequence[ToolSettings] = (
         opt_in='builds: `bun pm trust <pkg>` or `"trustedDependencies": [...]` in package.json '
         "(it replaces Bun's built-in list); cooldown: `minimumReleaseAgeExcludes = [\"<pkg>\"]` "
         "under [install], or `bun install --minimum-release-age-excludes <pkg>` for one install",
+        commands=("bun",),
     ),
     ToolSettings(
         "pip",
@@ -287,6 +311,7 @@ TOOLS: Sequence[ToolSettings] = (
         opt_in="one command: `pip install --uploaded-prior-to <ISO date> <pkg>` (the command "
         "line overrides pip.conf), or `pip install --isolated ...`, which ignores all user "
         "configuration including index settings",
+        commands=("pip3", "pip"),
     ),
     ToolSettings(
         "uv", (".config/uv/uv.toml",), edit_uv_toml,
@@ -295,5 +320,6 @@ TOOLS: Sequence[ToolSettings] = (
         opt_in="exempt packages: `exclude-newer-package = { <pkg> = false }` in uv.toml or "
         "[tool.uv]; one command: `--exclude-newer-package <pkg>=false`; a project's own "
         "settings override the user uv.toml",
+        commands=("uv",),
     ),
 )  # fmt: skip
