@@ -859,8 +859,9 @@ def _plan_git_migration(
         f"credential.helper = {label} in {view.show(home / '.gitconfig')}, delete this file",
         "plaintext git credentials", key="migrate:git-credentials",
         migration=GitMigration(helper, label, home / ".gitconfig"),
-        note=f"Trade-off: git reads these from the {label} helper from now on. Items that "
-        "helper stores are readable by git's helper without a prompt (unlike vault items).",
+        note=f"Trade-off: git asks the {label} helper for these from now on. The helper is "
+        "trusted to read what it stored, so a program running as you can still get them with "
+        "`git credential fill`: they are off disk, not out of reach.",
         done=f"imported into git-credential-{label} and deleted")  # fmt: skip
 
 
