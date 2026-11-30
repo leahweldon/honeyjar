@@ -164,8 +164,11 @@ def _yaml_edit(text: str, apply: Callable[[dict[Any, Any]], list[str]]) -> tuple
     yaml = YAML()
     yaml.preserve_quotes = True
     data: Any = yaml.load(text) if text.strip() else None
+    # A file with only comments loads as None; keep those comments in front.
+    prefix = ""
     if data is None:
         data = CommentedMap()
+        prefix = text if text.endswith("\n") or not text else text + "\n"
     if not isinstance(data, dict):
         raise ValueError("top level is not a mapping")
     changes = apply(data)
@@ -173,7 +176,7 @@ def _yaml_edit(text: str, apply: Callable[[dict[Any, Any]], list[str]]) -> tuple
         return text, []
     out = io.StringIO()
     yaml.dump(data, out)
-    return out.getvalue(), changes
+    return prefix + out.getvalue(), changes
 
 
 def _yarn(data: dict[Any, Any]) -> list[str]:
