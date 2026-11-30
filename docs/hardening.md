@@ -39,10 +39,26 @@ run (as `scan --save` does) and prints the score change.
 
 ### 2. Package-manager safety settings
 
-honeyjar edits only tools that are configured, meaning their per-user config
-file already exists. It never creates config for a tool you do not use. Values
-that are already as safe or stricter are left alone. An absolute cooldown date
-you set yourself (pip, uv) is kept. The cooldown is 7 days.
+honeyjar handles each tool one of three ways:
+
+- **Configured** (its per-user config file exists): honeyjar edits that file.
+- **Installed but not configured** (its command is on `PATH`, no config file):
+  honeyjar plans to create the per-user file with only the safety settings
+  and a comment saying honeyjar created it. The plan marks the row
+  "creates file", and `honeyjar undo` deletes the file again, along with any
+  folders created for it if they are still empty. The commands looked up are
+  `npm`, `pnpm`, `yarn`, `bun`, `pip3` or `pip`, and `uv`.
+- **Not installed:** skipped.
+
+Values that are already as safe or stricter are left alone. An absolute
+cooldown date you set yourself (pip, uv) is kept. The cooldown is 7 days.
+
+New files are created in the first location in the table below. For pnpm,
+that is the macOS or Linux path, depending on the system honeyjar runs on.
+For pip on macOS, it is `~/Library/Application Support/pip/pip.conf` only if
+that folder already exists, as pip itself decides. For Bun, honeyjar uses
+`~/.bunfig.toml`; if you set `XDG_CONFIG_HOME`, Bun reads
+`$XDG_CONFIG_HOME/.bunfig.toml` instead, so move the file there.
 
 | Tool | File | Setting honeyjar ensures | Effect |
 | --- | --- | --- | --- |
@@ -63,8 +79,11 @@ you set yourself (pip, uv) is kept. The cooldown is 7 days.
   - A cooldown delays urgent security fixes by the same period; each tool has
     an exclude list for exceptions.
   - Older tool versions may not know the setting. Yarn before 4.10 rejects
-    unknown settings, so check `yarn --version` before applying.
-- **Undo:** the original file is restored byte for byte from its encrypted
+    unknown settings, so check `yarn --version` before applying. This matters most
+    when honeyjar creates `~/.yarnrc.yml` for an installed Yarn: every Yarn project
+    under your home reads it. Yarn 1 (classic) ignores `.yarnrc.yml`.
+- **Undo:** a file honeyjar created is deleted. It is kept if you edited it
+  since, unless you pass `--force`. An edited file is restored byte for byte from its encrypted
   backup.
 - **Format:**
   - INI files are edited line by line.
