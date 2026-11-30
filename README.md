@@ -48,131 +48,131 @@ honeyjar scan --home tests/fixtures/fake_home
 Scanned tests/fixtures/fake_home (shown as ~)
 Source            Risk       Type                    Location                Secret               Reason
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-npm / Yarn        critical   npm auth token          ~/.npmrc:2              FAKE… 3fe11b424012   registry token can
+npm / Yarn        critical   npm auth token          ~/.npmrc:2              FAKE… 2555ecb4e188   registry token can
                                                                                                   publish packages; file
                                                                                                   is world-readable
-                  critical   npm auth token          ~/.yarnrc.yml:2         FAKE… b9bc79b84a03   registry token can
+                  critical   npm auth token          ~/.yarnrc.yml:2         FAKE… 0f09b400155a   registry token can
                                                                                                   publish packages; file
                                                                                                   is world-readable
 
-PyPI / pip        critical   package index           ~/.config/pip/pip.con   FAKE… 2d6c38176032   package index
+PyPI / pip        critical   package index           ~/.config/pip/pip.con   FAKE… d6214e22ca0e   package index
                              password                f:2                                          credentials stored in
                                                                                                   plaintext; file is
                                                                                                   world-readable
-                  critical   pypi token              ~/.pypirc:8             FAKE… aa1b4165228b   can publish packages;
+                  critical   pypi token              ~/.pypirc:8             FAKE… 94c4746e5b49   can publish packages;
                                                                                                   file is world-readable
-                  critical   pypi token              ~/.pypirc:13            FAKE… ad91f937897d   TestPyPI credential,
+                  critical   pypi token              ~/.pypirc:13            FAKE… 5a3eddc9230f   TestPyPI credential,
                                                                                                   cannot publish to
                                                                                                   pypi.org; file is
                                                                                                   world-readable
 
-Cargo             critical   cargo registry token    ~/.cargo/credentials.   FAKE… 34a753e3b932   registry token can
+Cargo             critical   cargo registry token    ~/.cargo/credentials.   FAKE… c5c94d7e3ce8   registry token can
                                                      toml:2                                       publish crates; file
                                                                                                   is world-readable
 
-RubyGems          critical   rubygems api key        ~/.gem/credentials:2    FAKE… 4f19205f8506   API key can publish
+RubyGems          critical   rubygems api key        ~/.gem/credentials:2    FAKE… dd99c0485301   API key can publish
                                                                                                   gems; file is
                                                                                                   world-readable
 
-GitHub CLI        critical   github oauth token      ~/.config/gh/hosts.ym   FAKE… 6bbf9ca1959b   GitHub CLI token,
+GitHub CLI        critical   github oauth token      ~/.config/gh/hosts.ym   FAKE… 168f9b7ed8c7   GitHub CLI token,
                                                      l:3                                          usually with repo and
                                                                                                   workflow scopes; file
                                                                                                   is world-readable
 
-git credentials   critical   git credential          ~/.git-credentials:1    FAKE… e900e41efbec   plaintext credential
+git credentials   critical   git credential          ~/.git-credentials:1    FAKE… fe452cfea6f4   plaintext credential
                                                                                                   for github.com, can
                                                                                                   usually push code;
                                                                                                   file is world-readable
-                  critical   netrc password          ~/.netrc:3              FAKE… df367c82dee3   plaintext password for
+                  critical   netrc password          ~/.netrc:3              FAKE… db35c0b410af   plaintext password for
                                                                                                   api.example.com; file
                                                                                                   is world-readable
 
-AWS               critical   aws secret access key   ~/.aws/credentials:3    FAKE… 9deb9f4c03af   long-lived cloud
+AWS               critical   aws secret access key   ~/.aws/credentials:3    FAKE… 628a3092f173   long-lived cloud
                                                                                                   access key; file is
                                                                                                   world-readable
-                  critical   aws secret access key   ~/.aws/credentials:7    FAKE… 31533c045695   temporary access key
+                  critical   aws secret access key   ~/.aws/credentials:7    FAKE… 796db09b4336   temporary access key
                                                                                                   with a session token;
                                                                                                   file is world-readable
-                  critical   aws session token       ~/.aws/credentials:8    FAKE… 1cdb259a1f41   temporary session
+                  critical   aws session token       ~/.aws/credentials:8    FAKE… ed9fb9cfc092   temporary session
                                                                                                   token; file is
                                                                                                   world-readable
 
-Google Cloud      critical   gcloud refresh token    ~/.config/gcloud/appl   FAKE… 60e03c21da37   refresh token grants
+Google Cloud      critical   gcloud refresh token    ~/.config/gcloud/appl   FAKE… 7768b7838d94   refresh token grants
                                                      ication_default_crede                        ongoing cloud access;
                                                      ntials.json:5                                file is world-readable
-                  high       oauth client secret     ~/.config/gcloud/appl   FAKE… fbd1a3a42786   OAuth client secret
+                  high       oauth client secret     ~/.config/gcloud/appl   FAKE… d5bccdf8d605   OAuth client secret
                                                      ication_default_crede                        paired with the
                                                      ntials.json:4                                refresh token; file is
                                                                                                   world-readable
 
-Azure             critical   azure access token      ~/.azure/msal_token_c   FAKE… c3c9def9103e   short-lived cloud
+Azure             critical   azure access token      ~/.azure/msal_token_c   FAKE… adb4af3666eb   short-lived cloud
                                                      ache.json:5                                  access token; file is
                                                                                                   world-readable
-                  critical   azure refresh token     ~/.azure/msal_token_c   FAKE… afd4a629bc85   refresh token grants
+                  critical   azure refresh token     ~/.azure/msal_token_c   FAKE… b2421bac5734   refresh token grants
                                                      ache.json:11                                 ongoing cloud access;
                                                                                                   file is world-readable
 
-Docker            critical   docker registry         ~/.docker/config.json   FAKE… 3572566753c8   registry credential
+Docker            critical   docker registry         ~/.docker/config.json   FAKE… 9fa1152ebef4   registry credential
                              credential              :4                                           can push images; file
                                                                                                   is world-readable
-                  critical   docker identity token   ~/.docker/config.json   FAKE… dd1daaa237f6   registry credential
+                  critical   docker identity token   ~/.docker/config.json   FAKE… 9edb61491caa   registry credential
                                                      :7                                           can push images; file
                                                                                                   is world-readable
 
-Kubernetes        critical   kubernetes token        ~/.kube/config:16       FAKE… f9c32fa97456   cluster credential for
+Kubernetes        critical   kubernetes token        ~/.kube/config:16       FAKE… 898b419eeeb6   cluster credential for
                                                                                                   user fake-admin; file
                                                                                                   is world-readable
 
-SSH keys          critical   ssh private key         ~/.ssh/id_ed25519:1     FAKE… e43fce4a821a   private key;
+SSH keys          critical   ssh private key         ~/.ssh/id_ed25519:1     FAKE… 082297d84755   private key;
                                                                                                   passphrase protection
                                                                                                   could not be
                                                                                                   confirmed; file is
                                                                                                   world-readable
-                  critical   ssh private key         ~/.ssh/id_rsa_deploy:   FAKE… 1d1fc6b470f8   private key without a
+                  critical   ssh private key         ~/.ssh/id_rsa_deploy:   FAKE… d26cecca1375   private key without a
                                                      1                                            passphrase; file is
                                                                                                   world-readable
 
-.env files        critical   database password       ~/projects/webapp/.en   FAKE… 73f5239b538b   plaintext secret in a
+.env files        critical   database password       ~/projects/webapp/.en   FAKE… e0dce9183e6a   plaintext secret in a
                                                      v:2                                          .env file; file is
                                                                                                   world-readable
-                  critical   stripe secret key       ~/projects/webapp/.en   FAKE… a0da904ae39d   plaintext secret in a
+                  critical   stripe secret key       ~/projects/webapp/.en   FAKE… 33fcb6cc2b23   plaintext secret in a
                                                      v:3                                          .env file; file is
                                                                                                   world-readable
-                  critical   anthropic api key       ~/projects/webapp/.en   FAKE… 702966576a25   plaintext secret in a
+                  critical   anthropic api key       ~/projects/webapp/.en   FAKE… 4dd5175e9dbd   plaintext secret in a
                                                      v:4                                          .env file; file is
                                                                                                   world-readable
-                  high       generic secret          ~/projects/api/.env.l   FAKE… 742aaf86da28   plaintext secret in a
+                  high       generic secret          ~/projects/api/.env.l   FAKE… 0125f06bad7c   plaintext secret in a
                                                      ocal:1                                       .env file; file is
                                                                                                   world-readable
 
-shell history     critical   openai api key          ~/.bash_history:2       FAKE… 075bee8b7557   typed on the command
+shell history     critical   openai api key          ~/.bash_history:2       FAKE… 1f87f8eb27c2   typed on the command
                                                                                                   line and kept in shell
                                                                                                   history; file is
                                                                                                   world-readable
-                  critical   database password       ~/.bash_history:3       FAKE… 9706ff0f5ba0   typed on the command
+                  critical   database password       ~/.bash_history:3       FAKE… d4ddada31987   typed on the command
                                                                                                   line and kept in shell
                                                                                                   history; file is
                                                                                                   world-readable
-                  critical   github token            ~/.zsh_history:2        FAKE… 626a4630904d   typed on the command
+                  critical   github token            ~/.zsh_history:2        FAKE… 4f5822486971   typed on the command
                                                                                                   line and kept in shell
                                                                                                   history; file is
                                                                                                   world-readable
-                  critical   bearer token            ~/.zsh_history:3        FAKE… 07af99b4fe2b   typed on the command
+                  critical   bearer token            ~/.zsh_history:3        FAKE… a89f44aa6a8e   typed on the command
                                                                                                   line and kept in shell
                                                                                                   history; file is
                                                                                                   world-readable
 
-AI tool configs   critical   github token            ~/.claude.json:7        FAKE… e3fbcfb9b452   secret in an AI tool
+AI tool configs   critical   github token            ~/.claude.json:7        FAKE… 57fe6bbdc489   secret in an AI tool
                                                                                                   config, readable by
                                                                                                   coding agents and MCP
                                                                                                   servers; file is
                                                                                                   world-readable
-                  critical   openai api key          ~/.codex/auth.json:2    FAKE… 1c0787bb53a8   secret in an AI tool
+                  critical   openai api key          ~/.codex/auth.json:2    FAKE… 48dd4205ebb0   secret in an AI tool
                                                                                                   config, readable by
                                                                                                   coding agents and MCP
                                                                                                   servers; file is
                                                                                                   world-readable
-                  critical   database password       ~/.cursor/mcp.json:6    FAKE… 573065ea6231   secret in an AI tool
+                  critical   database password       ~/.cursor/mcp.json:6    FAKE… c9c60be0e8dd   secret in an AI tool
                                                                                                   config, readable by
                                                                                                   coding agents and MCP
                                                                                                   servers; file is
@@ -274,7 +274,9 @@ It fixes three things:
 - **Permissions:** credential files to 600 and credential folders (`~/.ssh`,
   `~/.aws`, `~/.docker`, `~/.kube`, `~/.honeyjar` and others) to 700.
 - **Package-manager settings:** no install scripts and a 7-day release
-  cooldown for npm, pnpm, Yarn, Bun, pip and uv, if they are configured.
+  cooldown for npm, pnpm, Yarn, Bun, pip and uv. Existing user configs are
+  edited; for a tool that is installed but has no user config, honeyjar
+  creates one (`honeyjar undo` deletes it).
 - **Shell history:** removes only the lines that contain detected secrets.
 
 The plan explains the trade-off of each package-manager setting and how to opt
@@ -304,10 +306,10 @@ Hardening plan for fake_home
 Plan
  #   Action        File                         Change                       Why                          Reversible
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- 1   permissions   ~/.aws                       chmod 700 (now 755)          credential folder is         yes
+ 1   permissions   ~/.aws                       chmod 700 (currently 755)    credential folder is         yes
                                                                              readable or writable by
                                                                              other users
- 2   permissions   ~/.netrc                     chmod 600 (now 644)          credential file is           yes
+ 2   permissions   ~/.netrc                     chmod 600 (currently 644)    credential file is           yes
                                                                              readable or writable by
                                                                              other users
  3   settings      ~/.npmrc                     set ignore-scripts=true,     npm: block install scripts   yes, backed up
