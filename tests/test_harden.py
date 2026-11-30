@@ -541,3 +541,19 @@ def test_was_reports_the_mode_found_at_apply_time(home: Path) -> None:
     (home / ".aws").chmod(0o750)
     outcome = apply_actions([plan.actions[0]], ctx, backups)
     assert outcome.applied == [(plan.actions[0], "chmod 700 (was 750)")]
+
+
+def test_only_marks_unselected_actions(home: Path) -> None:
+    text = _plain(_cli("harden", "--home", str(home), "--only", "1,4"))
+    statuses = column_cells(text, "Status", None, "#")
+    assert statuses[0] == "selected"
+    assert statuses[3] == "selected"
+    assert statuses[1] == "skipped (not selected)"
+    assert statuses.count("selected") == 2
+    assert statuses.count("skipped (not selected)") == len(statuses) - 2
+
+
+def test_no_status_column_when_everything_is_selected(home: Path) -> None:
+    text = _plain(_cli("harden", "--home", str(home)))
+    header = next(line for line in text.splitlines() if "Reversible" in line)
+    assert "Status" not in header
