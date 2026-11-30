@@ -78,7 +78,7 @@ def temp_keychain(tmp_path: Path) -> Iterator[Path]:
 
 
 def test_store_round_trip(temp_keychain: Path) -> None:
-    store = MacKeychain(temp_keychain)
+    store = MacKeychain(temp_keychain, protect=False)
     assert store.available()
     account = f"test-{secrets.token_hex(4)}"
     secret = secrets.token_bytes(32)
@@ -108,8 +108,9 @@ def _tree(home: Path) -> dict[str, tuple[str, int]]:
 def test_harden_apply_and_undo_with_real_keychain(
     fake_home: Path, temp_keychain: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store = MacKeychain(temp_keychain)
-    monkeypatch.setattr(keychain, "default_store", lambda: store)
+    # Unprotected items: CI has no one to answer a confirmation dialog.
+    store = MacKeychain(temp_keychain, protect=False)
+    monkeypatch.setattr(keychain, "default_store", lambda _service=keychain.SERVICE: store)
     (fake_home / ".netrc").chmod(0o644)
     original = _tree(fake_home)
     runner = CliRunner()

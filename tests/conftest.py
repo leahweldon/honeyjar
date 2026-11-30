@@ -72,14 +72,22 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
 def memory_keychain(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> keychain.MemoryStore:
-    """Replace the OS keychain with an in-memory store.
+    """Replace the OS keychain with in-memory stores, one per service.
+
+    Returns the store for backup keys; ``keychain.default_store(VAULT_SERVICE)``
+    gives the vault's.
 
     Keychain commands are blocked unless a test is marked ``real_keychain``
     (opt-in integration tests that use a temporary keychain).
     """
-    store = keychain.MemoryStore()
+    stores: dict[str, keychain.MemoryStore] = {keychain.SERVICE: keychain.MemoryStore()}
+
+    def fake_default_store(service: str = keychain.SERVICE) -> keychain.MemoryStore:
+        return stores.setdefault(service, keychain.MemoryStore())
+
+    store = stores[keychain.SERVICE]
     if request.node.get_closest_marker("real_keychain") is None:
-        monkeypatch.setattr(keychain, "default_store", lambda: store)
+        monkeypatch.setattr(keychain, "default_store", fake_default_store)
 
         def refuse(argv: list[str], _stdin: str | None) -> None:
             raise RuntimeError(f"keychain command blocked in tests: {argv[0]}")

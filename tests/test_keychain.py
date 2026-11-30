@@ -16,6 +16,7 @@ from honeyjar.keychain import (
 )
 
 ORIGINAL_DEFAULT_STORE = keychain.default_store
+ORIGINAL_RUN = keychain._run
 SECRET = bytes(range(32))
 
 
@@ -79,7 +80,10 @@ def test_mac_default_keychain_has_no_path(recorder: Recorder) -> None:
     assert recorder.calls[0][0][-1] == "-w"
 
 
-@pytest.mark.parametrize(("code", "message"), [(44, "no backup key"), (1, "security exit 1")])
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [(44, "no item run1"), (1, "security exit 1"), (124, "confirmation dialog may be waiting")],
+)
 def test_mac_get_errors_never_echo_output(recorder: Recorder, code: int, message: str) -> None:
     recorder.returncode = code
     recorder.stdout = SECRET.hex()
@@ -129,7 +133,7 @@ def test_secret_tool_errors(recorder: Recorder) -> None:
     recorder.returncode = 1
     with pytest.raises(KeychainError, match="secret-tool exit 1"):
         SecretToolStore().put("run1", SECRET)
-    with pytest.raises(KeychainError, match="no backup key"):
+    with pytest.raises(KeychainError, match="no item run1"):
         SecretToolStore().get("run1")
 
 
@@ -159,3 +163,43 @@ def test_memory_store() -> None:
 
 def test_conftest_swaps_default_store(memory_keychain: MemoryStore) -> None:
     assert keychain.default_store() is memory_keychain
+
+
+def test_items_are_protected_by_default(recorder: Recorder, tmp_path: Path) -> None:
+    MacKeychain(tmp_path / "k.keychain-db").put("run1", SECRET)
+    MacKeychain().put("run2", SECRET)
+    MacKeychain(protect=False).put("run3", SECRET)
+    protected, default_keychain, unprotected = (stdin or "" for _, stdin in recorder.calls)
+    assert f' -T "" {tmp_path / "k.keychain-db"}\n' in protected
+    assert default_keychain.endswith(' -T ""\n')
+    assert "-T" not in unprotected.split()
+
+
+def test_service_is_configurable(recorder: Recorder) -> None:
+    store = MacKeychain(service=keychain.VAULT_SERVICE)
+    store.put("npm", SECRET)
+    recorder.stdout = SECRET.hex()
+    store.get("npm")
+    store.delete("npm")
+    assert "-s honeyjar -a npm" in (recorder.calls[0][1] or "")
+    for argv, _ in recorder.calls[1:]:
+        assert argv[argv.index("-s") + 1] == "honeyjar"
+    SecretToolStore(service="honeyjar").put("npm", SECRET)
+    assert recorder.calls[-1][0][-3:] == ["honeyjar", "account", "npm"]
+
+
+def test_timeout_becomes_an_exit_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    def hang(*_args: object, **_kwargs: object) -> None:
+        raise subprocess.TimeoutExpired(cmd="security", timeout=1)
+
+    monkeypatch.setattr(subprocess, "run", hang)
+    result = ORIGINAL_RUN(["/usr/bin/security", "find-generic-password"], None)
+    assert result.returncode == keychain.TIMED_OUT
+
+
+def test_default_store_uses_the_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    store = ORIGINAL_DEFAULT_STORE(keychain.VAULT_SERVICE)
+    assert isinstance(store, MacKeychain)
+    assert (store.service, store.protect) == ("honeyjar", True)
