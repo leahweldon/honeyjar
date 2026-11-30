@@ -5,6 +5,11 @@ the places supply-chain malware looks for them, helps you lock them down, and
 plants decoys that warn you when something goes looking.
 
 > **Status:** early development. `scan`, `report` and `harden` work; `tripwire` is a stub.
+>
+> **Supported platforms:** macOS and Linux. CI tests both (macos-latest and
+> ubuntu-latest). Windows is not supported: honeyjar relies on POSIX file
+> permissions, and its OS keychain backends are the macOS Keychain and the
+> Linux Secret Service.
 
 ## What it will do
 
