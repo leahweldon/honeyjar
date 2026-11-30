@@ -46,16 +46,18 @@ def pem(label: str, body: str, headers: str = "") -> str:
     return f"-----BEGIN {kind}\n{headers}{body}\n-----END {kind}\n"
 
 
-def column_cells(output: str, column: str, next_column: str, row_key: str) -> list[str]:
+def column_cells(output: str, column: str, next_column: str | None, row_key: str) -> list[str]:
     """Reassemble the cells of one column from a rendered Rich table.
 
     ``row_key`` names a column that is non-empty only on the first line of
     each row, so wrapped lines can be joined back into whole cells.
+    ``next_column`` None means the column runs to the end of the line.
     """
     lines = output.splitlines()
-    header = next(i for i, ln in enumerate(lines) if column in ln and next_column in ln)
+    header = next(i for i, ln in enumerate(lines) if column in ln and (next_column or column) in ln)
     head = lines[header]
-    start, end = head.index(column), head.index(next_column)
+    start = head.index(column)
+    end = head.index(next_column) if next_column else None
     key_start = head.index(row_key)
     key_end = key_start + len(row_key)
     cells: list[str] = []

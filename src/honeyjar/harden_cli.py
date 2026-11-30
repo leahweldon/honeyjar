@@ -50,7 +50,7 @@ def render_plan(plan: Plan, view: PathView, console: Console) -> None:
                 Text(view.show(action.path)),
                 Text(action.change),
                 Text(action.reason),
-                "yes, backed up" if action.needs_backup else "yes",
+                _reversible(action),
             )
         console.print(Text("Plan", style="bold"))
         console.print(table)
@@ -65,6 +65,12 @@ def render_plan(plan: Plan, view: PathView, console: Console) -> None:
         console.print(Text("\nAdvice (not automated)", style="bold"))
         for item in plan.advice:
             console.print(Text.assemble("  ", (item.title, "bold"), f": {item.text}"))
+
+
+def _reversible(action: Action) -> str:
+    if action.creates:
+        return "yes, undo deletes it"
+    return "yes, backed up" if action.needs_backup else "yes"
 
 
 def confirm(actions: Sequence[Action], view: PathView, ask: Ask) -> list[Action]:

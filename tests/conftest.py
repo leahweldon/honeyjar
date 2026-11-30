@@ -88,6 +88,12 @@ def memory_keychain(
     return store
 
 
+@pytest.fixture(autouse=True)
+def no_installed_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Plans must not depend on which package managers the test machine has."""
+    monkeypatch.setattr("honeyjar.harden.find_tool", lambda _command: None)
+
+
 @pytest.fixture
 def fake_home(tmp_path: Path) -> Path:
     """A writable copy of tests/fixtures/fake_home with owner-only permissions.
