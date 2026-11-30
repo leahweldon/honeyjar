@@ -27,7 +27,7 @@ predictable places, and installing a package can run arbitrary code.
 | --- | --- |
 | Plaintext secrets sitting in known locations | `scan` finds them; `report` shows what is exposed. |
 | Credentials readable by other local users | `harden` sets credential files to 600 and credential folders to 700. |
-| Long-lived tokens readable by any process | Planned: `harden` will move supported secrets into the OS keychain. Today it lists the logins and rotations to do. |
+| Long-lived tokens readable by any process | `harden` moves npm, PyPI, git and shell-exported tokens (and, opt-in, AI tool config keys) into the OS keychain, and `honeyjar exec` hands them to one command at a time. On macOS, vault items trust no application, so a silent `security find-generic-password -w` gets a confirmation dialog instead of the secret. |
 | Install scripts running on `npm install` and similar | `harden` disables install scripts where the tool supports it and sets a 7-day release cooldown, so freshly published malicious versions are skipped. |
 | Secrets kept in shell history | `harden` removes the history lines that contain them and recommends ignore-space settings. |
 | honeyjar's own changes going wrong | Dry run by default, confirmation per change, atomic edits, encrypted backups with the key in the OS keychain, and `honeyjar undo`. |
@@ -41,6 +41,14 @@ predictable places, and installing a package can run arbitrary code.
   the keychain for secrets (subject to OS prompts), and can read secrets from
   environment variables and process memory. Keychain storage raises the bar;
   it is not a sandbox.
+- **Secrets once they leave the keychain.** On macOS, a dialog answered
+  with **Always Allow** makes later reads by that program silent; when the
+  program is `security`, that means any process. On Linux, the Secret
+  Service gives any process running as you every item while the keyring is
+  unlocked. A command run with `honeyjar exec` and everything it starts can
+  read the variable. Credentials moved into git's own keychain helper can be
+  read back with `git credential fill` without a prompt. See
+  [SECURITY.md](SECURITY.md#keychain-items-and-access-control).
 - **Credentials already stolen.** honeyjar cannot revoke anything. If a
   finding or tripwire suggests exposure, rotate the credential with its provider.
 - **Root or kernel compromise**, or an attacker who disables honeyjar.
@@ -70,6 +78,7 @@ predictable places, and installing a package can run arbitrary code.
 
 - honeyjar runs as the user whose home it inspects, and is installed from a
   trusted source.
-- The OS keychain is available and unlocked only for that user.
+- The OS keychain is available and unlocked only for that user, and the user
+  reads keychain dialogs before answering them.
 - Tripwire alerts are local. Any future feature that needs a network call will
   be opt-in and documented in SECURITY.md first.

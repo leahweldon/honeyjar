@@ -23,6 +23,11 @@ promises:
   as a command-line argument. Snapshots (`scan --save`) and reports
   (`report --html`) hold only redacted metadata. Everything is written with
   owner-only permissions.
+- **Secrets travel on stdin only.** `honeyjar vault store` reads from a
+  hidden prompt or stdin, never from arguments, and hands the value to
+  `/usr/bin/security` or `secret-tool` on stdin. `honeyjar exec` puts secrets
+  only into the environment of the command it runs, and prints and writes
+  nothing.
 - **No changes without consent.** `harden` is a dry run unless you pass
   `--apply`, then it asks before each change, and every change can be undone
   with `honeyjar undo`. See [docs/hardening.md](docs/hardening.md).
@@ -53,6 +58,49 @@ secret with a random 256-bit key, truncated to 12 hex characters and shown as
   reveals nothing about the key.
 - Before keyed fingerprints, honeyjar used plain SHA-256 (`sha256:…`). Those
   snapshots (schema 1) are no longer read.
+
+## Keychain items and access control
+
+honeyjar keeps two kinds of keychain items: vault secrets (service
+`honeyjar`) and backup run keys (service `honeyjar-backup`). Backups can
+contain secrets that `harden` moved into the vault, so both get the same
+protection.
+
+**macOS.** Items are created with `security add-generic-password -T ""`.
+By default the program that creates an item is trusted to read it; for these
+items that would be `/usr/bin/security`, which any process can run. With
+`-T ""` no application is on the item's access list, so every read,
+including `security find-generic-password -w` from malware and honeyjar's own
+reads, makes macOS ask you first. Limits:
+
+- **Always Allow.** Choosing it in the dialog adds that program to the
+  item's access list, and its later reads are silent. When the dialog comes
+  from `security`, Always Allow lets every process that runs `security` read
+  the item. Choose **Allow** (once) instead.
+- **Prompt fatigue.** honeyjar asks at expected moments: `vault store` and
+  `harden --apply` read each item back once to verify it, and `exec` and
+  `undo` read what they need. An unexpected dialog naming `security` or an
+  unknown program is a warning sign: choose **Deny**.
+- **No GUI.** Over SSH or in CI there is no one to answer the dialog: the
+  read fails or waits until honeyjar's 30-second timeout ("a keychain
+  confirmation dialog may be waiting"). honeyjar's CI checks this with a
+  temporary keychain; it is not tested on a desktop session.
+- **git's own helper.** `migrate:git-credentials` stores credentials with
+  `git-credential-osxkeychain`, which trusts itself, so `git credential fill`
+  returns them without a prompt. They are off disk, not protected like vault
+  items.
+
+**Linux.** The Secret Service (GNOME Keyring, KWallet) has no per-application
+access control. While your keyring is unlocked, any process running as you
+can read every item, for example with `secret-tool lookup`. The vault still
+keeps secrets out of files that malware harvests, but against code running
+as you it does not stop a targeted read.
+
+**exec.** The command run by `honeyjar exec`, and everything it starts
+(install scripts, plugins, subprocesses), sees the variable. Other processes
+running as you can often read a process's environment too (for example
+`/proc/<pid>/environ` on Linux). Use `exec` for specific commands such as
+`npm publish`, not for `npm install` or a whole shell session.
 
 ## Reporting a vulnerability
 

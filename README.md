@@ -4,7 +4,8 @@ A local-first CLI that finds plaintext credentials on a developer machine in
 the places supply-chain malware looks for them, helps you lock them down, and
 plants decoys that warn you when something goes looking.
 
-> **Status:** early development. `scan`, `report` and `harden` work; `tripwire` is a stub.
+> **Status:** early development. `scan`, `report`, `harden`, `vault` and `exec` work;
+> `tripwire` is a stub.
 >
 > **Supported platforms:** macOS and Linux. CI tests both (macos-latest and
 > ubuntu-latest). Windows is not supported: honeyjar relies on POSIX file
@@ -16,7 +17,9 @@ plants decoys that warn you when something goes looking.
 | Command             | Purpose                                                                                                         |
 | ------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `honeyjar scan`     | Find plaintext secrets in npm/PyPI configs, GitHub CLI, git credentials, cloud CLIs, Docker, kube, SSH keys, `.env` files, shell history and AI tool configs. |
-| `honeyjar harden`   | Tighten credential file permissions, package-manager safety settings and shell history. Dry run by default, encrypted backups, `honeyjar undo`. |
+| `honeyjar harden`   | Tighten credential file permissions, package-manager safety settings and shell history, and move plaintext tokens into the OS keychain. Dry run by default, encrypted backups, `honeyjar undo`. |
+| `honeyjar vault`    | Keep named secrets in the OS keychain: `store`, `list`, `rm`.                                                   |
+| `honeyjar exec`     | Run one command with vault secrets in its environment only.                                                     |
 | `honeyjar tripwire` | Plant decoy credentials that raise a local alert when read.                                                     |
 | `honeyjar report`   | Score the machine's credential hygiene.                                                                         |
 
@@ -277,7 +280,7 @@ number; the rest are shown as `skipped (not selected)`. Opt-in actions run
 only when you name them by ID, e.g. `--only uv-config`. Each run can be
 reverted with `honeyjar undo`.
 
-It fixes three things:
+It fixes four things:
 
 - **Permissions:** credential files to 600 and credential folders (`~/.ssh`,
   `~/.aws`, `~/.docker`, `~/.kube`, `~/.honeyjar` and others) to 700.
@@ -292,6 +295,23 @@ It fixes three things:
     and can make locked projects unresolvable. honeyjar recommends a
     per-project `[tool.uv] exclude-newer` instead.
 - **Shell history:** removes only the lines that contain detected secrets.
+- **Plaintext tokens:** moves them into the [vault](#vault) and leaves a
+  reference or a comment behind. Each secret is stored and read back before
+  the file is touched; if that fails, nothing changes.
+  - `migrate:npm`: `_authToken` in `~/.npmrc` becomes `${NPM_TOKEN?}`. Publish
+    with `honeyjar exec --secret npm=NPM_TOKEN -- npm publish`.
+  - `migrate:pypi`: password lines leave `~/.pypirc`. Upload with
+    `honeyjar exec --secret pypi=TWINE_PASSWORD -- twine upload dist/*`.
+  - `migrate:git-credentials`: imports `~/.git-credentials` into git's
+    osxkeychain or libsecret helper, points `credential.helper` at it and
+    deletes the file.
+  - `migrate:ai-config:<path>`: API keys exported in shell startup files
+    (`~/.zshrc`, `~/.bashrc`, ...) become a comment naming the vault item.
+    Keys in AI tool JSON configs move only when you name the action
+    (opt-in), because whether each tool reads them from the environment is
+    not verified.
+  - Advice only: `gh auth login` (keychain storage), Docker `credsStore`,
+    and SSO or other short-lived logins for cloud CLIs.
 
 The plan explains the trade-off of each package-manager setting and how to opt
 a project or package back in; see [docs/hardening.md](docs/hardening.md#trade-offs-and-opting-back-in).
@@ -310,8 +330,10 @@ the score, and honeyjar says so. Details, risks and sources:
 [docs/hardening.md](docs/hardening.md).
 
 Dry run on a copy of the fixture home, with one folder and one file loosened
-so permission fixes show up. It was run with no package managers on `PATH`,
-so no version checks apply (output at 120 columns):
+so permission fixes show up. It was run with an empty `PATH`; honeyjar still
+looks in the usual install folders, where it found npm, pip and git. At 120
+columns the long migration IDs do not fit a table, so the plan is shown as
+blocks:
 
 ```sh
 cp -R tests/fixtures/fake_home /tmp/demo/fake_home && cd /tmp/demo
@@ -322,65 +344,104 @@ honeyjar harden --home fake_home
 ```text
 Hardening plan for fake_home
 Plan
-#   ID                        File                         Change             Why                Reversible     Status
-──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-1   perm:~/.aws               ~/.aws                       chmod 700          credential         yes            selected
-                                                           (currently 755)    folder is
-                                                                              readable or
-                                                                              writable by
-                                                                              other users
-2   perm:~/.netrc             ~/.netrc                     chmod 600          credential file    yes            selected
-                                                           (currently 644)    is readable or
-                                                                              writable by
-                                                                              other users
-3   npm-config                ~/.npmrc                     set                npm: block         yes, backed    selected
-                                                           ignore-scripts=…   install scripts    up
-                                                                              and versions
-                                                                              newer than 7
-                                                                              days
-                                                                              (min-release-age
-                                                                              needs npm
-                                                                              11.10+)
-4   pnpm-config               ~/.config/pnpm/config.yaml   set                pnpm: hold back    yes, backed    selected
-                                                           minimumReleaseA…   versions newer     up
-                                                           10080,             than 7 days and
-                                                           dangerouslyAllo…   keep dependency
-                                                           false              builds opt-in
-5   yarn-config               ~/.yarnrc.yml                set                yarn: keep         yes, backed    selected
-                                                           npmMinimalAgeGa…   dependency         up
-                                                           "1w"               scripts off and
-                                                                              hold back
-                                                                              versions newer
-                                                                              than 1 week
-                                                                              (npmMinimalAgeG…
-                                                                              needs Yarn
-                                                                              4.10+; older
-                                                                              Yarn rejects
-                                                                              unknown
-                                                                              settings)
-6   bun-config                ~/.bunfig.toml               set [install]      bun: hold back     yes, backed    selected
-                                                           minimumReleaseA…   versions newer     up
-                                                           = 604800           than 7 days
-                                                                              (dependency
-                                                                              scripts are
-                                                                              already opt-in)
-7   uv-config                 ~/.config/uv/uv.toml         set                uv: hold back      yes, backed    opt-in: add
-                                                           exclude-newer =    uploads newer      up             with --only
-                                                           "1 week"           than 1 week in                    uv-config
-                                                                              EVERY uv project
-                                                                              on this machine
-                                                                              (relative values
-                                                                              need uv
-                                                                              0.9.17+); opt-in
-                                                                              only
-8   history:~/.bash_history   ~/.bash_history              remove 2 lines     shell history      yes, backed    selected
-                                                           (2, 3)             keeps secrets      up
-                                                                              typed on the
-                                                                              command line
-9   history:~/.zsh_history    ~/.zsh_history               remove 2 lines     shell history      yes, backed    selected
-                                                           (2, 3)             keeps secrets      up
-                                                                              typed on the
-                                                                              command line
+  1  perm:~/.aws
+     File       ~/.aws
+     Change     chmod 700 (currently 755)
+     Why        credential folder is readable or writable by other users
+     Reversible yes
+     Status     selected
+
+  2  perm:~/.netrc
+     File       ~/.netrc
+     Change     chmod 600 (currently 644)
+     Why        credential file is readable or writable by other users
+     Reversible yes
+     Status     selected
+
+  3  npm-config
+     File       ~/.npmrc
+     Change     set ignore-scripts=true
+     Why        npm: block install scripts and versions newer than 7 days (min-release-age needs npm 11.10+)
+     Reversible yes, backed up
+     Status     selected
+
+  4  pnpm-config
+     File       ~/.config/pnpm/config.yaml
+     Change     set minimumReleaseAge: 10080, dangerouslyAllowAllBuilds: false
+     Why        pnpm: hold back versions newer than 7 days and keep dependency builds opt-in
+     Reversible yes, backed up
+     Status     selected
+
+  5  yarn-config
+     File       ~/.yarnrc.yml
+     Change     set npmMinimalAgeGate: "1w"
+     Why        yarn: keep dependency scripts off and hold back versions newer than 1 week (npmMinimalAgeGate needs Yarn 4.10+; older Yarn rejects unknown settings)
+     Reversible yes, backed up
+     Status     selected
+
+  6  bun-config
+     File       ~/.bunfig.toml
+     Change     set [install] minimumReleaseAge = 604800
+     Why        bun: hold back versions newer than 7 days (dependency scripts are already opt-in)
+     Reversible yes, backed up
+     Status     selected
+
+  7  uv-config
+     File       ~/.config/uv/uv.toml
+     Change     set exclude-newer = "1 week"
+     Why        uv: hold back uploads newer than 1 week in EVERY uv project on this machine (relative values need uv 0.9.17+); opt-in only
+     Reversible yes, backed up
+     Status     opt-in: add with --only uv-config
+
+  8  history:~/.bash_history
+     File       ~/.bash_history
+     Change     remove 2 lines (2, 3)
+     Why        shell history keeps secrets typed on the command line
+     Reversible yes, backed up
+     Status     selected
+
+  9  history:~/.zsh_history
+     File       ~/.zsh_history
+     Change     remove 2 lines (2, 3)
+     Why        shell history keeps secrets typed on the command line
+     Reversible yes, backed up
+     Status     selected
+
+ 10  migrate:npm
+     File       ~/.npmrc
+     Change     move 1 secret to the vault (npm)
+     Why        literal registry token in ~/.npmrc; it becomes a ${NPM_TOKEN?} reference
+     Reversible yes, backed up
+     Status     selected
+
+ 11  migrate:pypi
+     File       ~/.pypirc
+     Change     move 2 secrets to the vault (pypi, pypi-testpypi)
+     Why        literal upload token in ~/.pypirc; the password line is removed
+     Reversible yes, backed up
+     Status     selected
+
+ 12  migrate:ai-config:~/.claude.json
+     File       ~/.claude.json
+     Change     move 1 secret to the vault (github-personal-access-token)
+     Why        API key stored in an AI tool config (opt-in: tool behaviour not verified)
+     Reversible yes, backed up
+     Status     opt-in: add with --only migrate:ai-config:~/.claude.json
+
+ 13  migrate:ai-config:~/.codex/auth.json
+     File       ~/.codex/auth.json
+     Change     move 1 secret to the vault (openai-api-key)
+     Why        API key stored in an AI tool config (opt-in: tool behaviour not verified)
+     Reversible yes, backed up
+     Status     opt-in: add with --only migrate:ai-config:~/.codex/auth.json
+
+ 14  migrate:git-credentials
+     File       ~/.git-credentials
+     Change     import 1 credential (github.com) into git-credential-osxkeychain, set credential.helper = osxkeychain in ~/.gitconfig, delete this file
+     Why        plaintext git credentials
+     Reversible yes, backed up
+     Status     selected
+
 
 Trade-offs and how to opt back in
   npm-config: Trade-off: packages with a build step (native modules, node-gyp) will not build, and new releases, including urgent fixes, arrive 7 days late. Opt back in: one install: `npm install --ignore-scripts=false`; one package: `npm rebuild <pkg> --ignore-scripts=false`; one project: `ignore-scripts=false` in its .npmrc; skip the cooldown for some packages (npm 12+): `min-release-age-exclude[]=<pkg or glob>`.
@@ -388,6 +449,11 @@ Trade-offs and how to opt back in
   yarn-config: Trade-off: dependencies with postinstall scripts are not built, and new releases arrive a week late. Opt back in: `"dependenciesMeta": {"<pkg>": {"built": true}}` in the root package.json; exempt from the age gate: `npmPreapprovedPackages: [<pkg or glob>]` in the project's .yarnrc.yml.
   bun-config: Trade-off: new releases, including urgent fixes, arrive 7 days late. Opt back in: builds: `bun pm trust <pkg>` or `"trustedDependencies": [...]` in package.json (it replaces Bun's built-in list); cooldown: `minimumReleaseAgeExcludes = ["<pkg>"]` under [install], or `bun install --minimum-release-age-excludes <pkg>` for one install.
   uv-config: Trade-off: a user-level cutoff applies to every uv project: a project whose uv.lock includes packages newer than the cutoff can fail to resolve (uv reports a global exclude-newer cutoff). Prefer a per-project cooldown (see advice). Opt back in: exempt one project: `exclude-newer = false` in its [tool.uv]; one command: `--exclude-newer false`; exempt packages: `exclude-newer-package = { <pkg> = false }`.
+  migrate:npm: Trade-off: npm sees the token only when run under honeyjar exec; installing public packages works without it. pnpm expands ${NAME} in ~/.npmrc, but its handling of the `?` form is not documented. Run the commands that need it with `honeyjar exec --secret npm=NPM_TOKEN -- <command>`.
+  migrate:pypi: Trade-off: twine reads TWINE_PASSWORD (uv publish reads UV_PUBLISH_TOKEN), so uploads need honeyjar exec; the username stays in ~/.pypirc. Run the commands that need it with `honeyjar exec --secret pypi=TWINE_PASSWORD -- <command>`.
+  migrate:ai-config:~/.claude.json: Trade-off: the value becomes ${NAME}; Claude Code documents this expansion for .mcp.json MCP servers, and support in ~/.claude.json is inferred, so start Claude under honeyjar exec. Run the commands that need it with `honeyjar exec --secret github-personal-access-token=GITHUB_PERSONAL_ACCESS_TOKEN -- <command>`.
+  migrate:ai-config:~/.codex/auth.json: Trade-off: the entry is removed; whether the tool reads the variable from its environment is not verified. Run the commands that need it with `honeyjar exec --secret openai-api-key=OPENAI_API_KEY -- <command>`.
+  migrate:git-credentials: Trade-off: git asks the osxkeychain helper for these from now on. The helper is trusted to read what it stored, so a program running as you can still get them with `git credential fill`: they are off disk, not out of reach.
 
 Already in place
   perm:~/.ssh: already 700
@@ -403,6 +469,9 @@ Already in place
 Advice (not automated)
   npm version unknown: `/usr/local/bin/npm --version` did not report a version, so honeyjar skipped the npm settings that need a minimum version. Check the version yourself.
   Upgrade pip to 26.1.0 to enable uploaded-prior-to: pip 21.2.4 is installed; uploaded-prior-to needs 26.1.0 or later, so honeyjar left it out. The other settings still apply.
+  GitHub CLI: keychain storage: Run `gh auth logout`, then `gh auth login`. gh stores the token in the system credential store unless you pass --insecure-storage, which writes hosts.yml.
+  Docker: credential store: Run `docker logout <registry>`, set "credsStore" in ~/.docker/config.json (osxkeychain on macOS; secretservice or pass on Linux), then `docker login` again.
+  Cloud CLIs: short-lived credentials: Prefer logins that issue short-lived tokens: `aws configure sso` and `aws sso login`, `gcloud auth login` (and application-default credentials only when needed), and `az login` with short sessions.
   Shell history: Keep secrets out of history: in zsh add `setopt HIST_IGNORE_SPACE` to ~/.zshrc, in bash add `HISTCONTROL=ignorespace` to ~/.bashrc, then start a command with a space to keep it out. Close other open shells after cleaning: a running shell can write its in-memory history back to the file.
   pip builds: Building a source distribution runs its code. `only-binary = :all:` in pip.conf refuses source builds, but packages without wheels will then fail to install.
   uv cooldown per project: Add `exclude-newer = "1 week"` under [tool.uv] in a project's pyproject.toml instead of a user-level setting. uv records the computed cutoff in that project's uv.lock and moves it only on `uv lock --upgrade` or `--refresh`, so other projects and existing lockfiles are unaffected.
@@ -435,6 +504,47 @@ Advice (not automated)
 
 Dry run: nothing was changed. Apply with `honeyjar harden --apply` (choose actions with `--only` and their IDs or numbers, e.g. `--only npm-config,perm:~/.ssh`).
 ```
+
+## Vault
+
+`honeyjar vault` keeps named secrets in the OS keychain under the service
+`honeyjar`. A secret is read from a hidden prompt (asked twice) or from stdin,
+never from the command line, and goes to `/usr/bin/security` or `secret-tool`
+on stdin only.
+
+```sh
+honeyjar vault store npm                 # hidden prompt
+pbpaste | honeyjar vault store openai-api-key
+honeyjar vault store npm --replace       # overwrite an existing item
+honeyjar vault list                      # names, created dates and variable names; never values
+honeyjar vault rm npm
+```
+
+`list` reads a small index at `~/.honeyjar/vault.json` (names and dates
+only), so it never touches a secret. On macOS, every item is created so that
+no application is trusted to read it: each read opens a keychain
+confirmation dialog, so malware cannot read it silently with
+`security find-generic-password -w`. Choosing **Always Allow** in that dialog
+removes the protection for that program. On Linux, the Secret Service gives
+the value to any process of yours while the keyring is unlocked. See
+[SECURITY.md](SECURITY.md#keychain-items-and-access-control).
+
+## Exec
+
+`honeyjar exec` runs one command with vault secrets set in that command's
+environment only. It prints nothing and writes nothing; honeyjar's own
+environment and your shell are unchanged.
+
+```sh
+honeyjar exec --secret npm=NPM_TOKEN -- npm publish
+honeyjar exec --secret pypi=TWINE_PASSWORD -- twine upload dist/*
+honeyjar exec --secret openai-api-key -- my-script   # variable defaults to OPENAI_API_KEY
+```
+
+`--secret` can be repeated. The exit code is the command's own (127 if it is
+not found, 2 if a secret is missing). Everything the command starts sees the
+variable too, including install scripts, so use it for specific commands
+such as `npm publish`, not for `npm install` or a whole shell session.
 
 ## Troubleshooting
 
@@ -473,7 +583,7 @@ must ignore a user-level cutoff, use `exclude-newer = false`.
 1. **Foundations:** CLI skeleton, fixtures, redaction, CI, docs.
 2. **Scan:** detectors for each credential location, redacted findings. *(done)*
 3. **Report:** scoring, snapshots, before/after, HTML and Markdown output. *(done)*
-4. **Harden:** permissions, package-manager settings and shell history with dry run, encrypted backups and undo *(done)*; moving secrets into the OS keychain next.
+4. **Harden:** permissions, package-manager settings and shell history with dry run, encrypted backups and undo; the vault, `exec`, and migrations of plaintext tokens into the OS keychain. *(done)*
 5. **Tripwire:** decoy credentials with local read alerts.
 
 ## Development
