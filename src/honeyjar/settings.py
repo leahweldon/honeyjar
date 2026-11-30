@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import io
 import re
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -20,10 +20,14 @@ from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap
 from tomlkit.items import Table
 
+from honeyjar.versions import Version
+
 COOLDOWN_DAYS = 7
 CREATED_HEADER = "# Created by honeyjar harden; `honeyjar undo` deletes this file.\n"
 
-Edit = Callable[[str], tuple[str, list[str]]]
+#: ``edit(text, skip)``: new text and the changes made, leaving out settings in ``skip``.
+Edit = Callable[[str, frozenset[str]], tuple[str, list[str]]]
+NOTHING: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +43,12 @@ class ToolSettings:
     opt_in: str = ""
     #: Commands that show the tool is installed (looked up on PATH).
     commands: tuple[str, ...] = ()
+    #: Minimum version per setting; older installs skip that setting.
+    minimums: Mapping[str, Version] = field(default_factory=dict)
+    #: Minimum version for honeyjar's config file to be read at all.
+    tool_minimum: Version | None = None
+    #: False for tools honeyjar must never run (Yarn: a Corepack shim may download it).
+    check_version: bool = True
 
     def create_path(self, home: Path, platform: str) -> str:
         """Where to create the per-user config when the tool has none."""
@@ -143,12 +153,14 @@ def _int_at_least(value: str | None, minimum: int) -> bool:
         return False
 
 
-def edit_npmrc(text: str) -> tuple[str, list[str]]:
+def edit_npmrc(text: str, skip: frozenset[str] = NOTHING) -> tuple[str, list[str]]:
     changes = []
-    if not _is_true(ini_value(text, "ignore-scripts")):
+    if "ignore-scripts" not in skip and not _is_true(ini_value(text, "ignore-scripts")):
         text = ini_set(text, "ignore-scripts", "true", sep="=")
         changes.append("ignore-scripts=true")
-    if not _int_at_least(ini_value(text, "min-release-age"), COOLDOWN_DAYS):
+    if "min-release-age" not in skip and not _int_at_least(
+        ini_value(text, "min-release-age"), COOLDOWN_DAYS
+    ):
         text = ini_set(text, "min-release-age", str(COOLDOWN_DAYS), sep="=")
         changes.append(f"min-release-age={COOLDOWN_DAYS}")
     return text, changes
@@ -165,8 +177,10 @@ def _pip_cooldown_ok(value: str | None) -> bool:
     return match is None or int(match.group(1)) >= COOLDOWN_DAYS
 
 
-def edit_pip_conf(text: str) -> tuple[str, list[str]]:
+def edit_pip_conf(text: str, skip: frozenset[str] = NOTHING) -> tuple[str, list[str]]:
     key = "uploaded-prior-to"
+    if key in skip:
+        return text, []
     if any(_pip_cooldown_ok(ini_value(text, key, s)) for s in ("global", "install")):
         return text, []
     return ini_set(text, key, f"P{COOLDOWN_DAYS}D", section="global"), [
@@ -196,38 +210,39 @@ def _yaml_edit(text: str, apply: Callable[[dict[Any, Any]], list[str]]) -> tuple
     return prefix + out.getvalue(), changes
 
 
-def _yarn(data: dict[Any, Any]) -> list[str]:
+def _yarn(data: dict[Any, Any], skip: frozenset[str]) -> list[str]:
     changes = []
-    if data.get("enableScripts") is True:
+    if "enableScripts" not in skip and data.get("enableScripts") is True:
         data["enableScripts"] = False
         changes.append("enableScripts: false")
-    if "npmMinimalAgeGate" not in data:
+    if "npmMinimalAgeGate" not in skip and "npmMinimalAgeGate" not in data:
         data["npmMinimalAgeGate"] = "1w"
         changes.append('npmMinimalAgeGate: "1w"')
     return changes
 
 
-def edit_yarnrc(text: str) -> tuple[str, list[str]]:
-    return _yaml_edit(text, _yarn)
+def edit_yarnrc(text: str, skip: frozenset[str] = NOTHING) -> tuple[str, list[str]]:
+    return _yaml_edit(text, lambda data: _yarn(data, skip))
 
 
 PNPM_MINUTES = COOLDOWN_DAYS * 24 * 60
 
 
-def _pnpm(data: dict[Any, Any]) -> list[str]:
+def _pnpm(data: dict[Any, Any], skip: frozenset[str]) -> list[str]:
     changes = []
     current = data.get("minimumReleaseAge")
-    if not isinstance(current, int) or isinstance(current, bool) or current < PNPM_MINUTES:
+    too_low = not isinstance(current, int) or isinstance(current, bool) or current < PNPM_MINUTES
+    if "minimumReleaseAge" not in skip and too_low:
         data["minimumReleaseAge"] = PNPM_MINUTES
         changes.append(f"minimumReleaseAge: {PNPM_MINUTES}")
-    if data.get("dangerouslyAllowAllBuilds") is True:
+    if "dangerouslyAllowAllBuilds" not in skip and data.get("dangerouslyAllowAllBuilds") is True:
         data["dangerouslyAllowAllBuilds"] = False
         changes.append("dangerouslyAllowAllBuilds: false")
     return changes
 
 
-def edit_pnpm_config(text: str) -> tuple[str, list[str]]:
-    return _yaml_edit(text, _pnpm)
+def edit_pnpm_config(text: str, skip: frozenset[str] = NOTHING) -> tuple[str, list[str]]:
+    return _yaml_edit(text, lambda data: _pnpm(data, skip))
 
 
 # --- TOML (tomlkit) ----------------------------------------------------------
@@ -235,7 +250,9 @@ def edit_pnpm_config(text: str) -> tuple[str, list[str]]:
 BUN_SECONDS = COOLDOWN_DAYS * 24 * 60 * 60
 
 
-def edit_bunfig(text: str) -> tuple[str, list[str]]:
+def edit_bunfig(text: str, skip: frozenset[str] = NOTHING) -> tuple[str, list[str]]:
+    if "minimumReleaseAge" in skip:
+        return text, []
     doc = tomlkit.parse(text)
     install = doc.get("install")
     if install is None:
@@ -250,7 +267,9 @@ def edit_bunfig(text: str) -> tuple[str, list[str]]:
     return tomlkit.dumps(doc), [f"[install] minimumReleaseAge = {BUN_SECONDS}"]
 
 
-def edit_uv_toml(text: str) -> tuple[str, list[str]]:
+def edit_uv_toml(text: str, skip: frozenset[str] = NOTHING) -> tuple[str, list[str]]:
+    if "exclude-newer" in skip:
+        return text, []
     doc = tomlkit.parse(text)
     if "exclude-newer" in doc:
         return text, []
@@ -266,8 +285,10 @@ TOOLS: Sequence[ToolSettings] = (
         "releases, including urgent fixes, arrive 7 days late",
         opt_in="one install: `npm install --ignore-scripts=false`; one package: "
         "`npm rebuild <pkg> --ignore-scripts=false`; one project: `ignore-scripts=false` in its "
-        ".npmrc; skip the cooldown for some packages: `min-release-age-exclude[]=<pkg or glob>`",
+        ".npmrc; skip the cooldown for some packages (npm 12+): "
+        "`min-release-age-exclude[]=<pkg or glob>`",
         commands=("npm",),
+        minimums={"min-release-age": (11, 10, 0)},
     ),
     ToolSettings(
         "pnpm",
@@ -280,6 +301,7 @@ TOOLS: Sequence[ToolSettings] = (
         "pnpm-workspace.yaml (pnpm 11; pnpm 10 used `onlyBuiltDependencies`); skip the cooldown: "
         "`minimumReleaseAgeExclude: [<pkg>]`",
         commands=("pnpm",),
+        tool_minimum=(11, 0, 0),
     ),
     ToolSettings(
         "yarn", (".yarnrc.yml",), edit_yarnrc,
@@ -291,6 +313,7 @@ TOOLS: Sequence[ToolSettings] = (
         "exempt from the age gate: `npmPreapprovedPackages: [<pkg or glob>]` in the project's "
         ".yarnrc.yml",
         commands=("yarn",),
+        check_version=False,
     ),
     ToolSettings(
         "bun", (".bunfig.toml",), edit_bunfig,
@@ -300,6 +323,7 @@ TOOLS: Sequence[ToolSettings] = (
         "(it replaces Bun's built-in list); cooldown: `minimumReleaseAgeExcludes = [\"<pkg>\"]` "
         "under [install], or `bun install --minimum-release-age-excludes <pkg>` for one install",
         commands=("bun",),
+        minimums={"minimumReleaseAge": (1, 3, 0)},
     ),
     ToolSettings(
         "pip",
@@ -312,6 +336,7 @@ TOOLS: Sequence[ToolSettings] = (
         "line overrides pip.conf), or `pip install --isolated ...`, which ignores all user "
         "configuration including index settings",
         commands=("pip3", "pip"),
+        minimums={"uploaded-prior-to": (26, 1, 0)},
     ),
     ToolSettings(
         "uv", (".config/uv/uv.toml",), edit_uv_toml,
@@ -321,5 +346,6 @@ TOOLS: Sequence[ToolSettings] = (
         "[tool.uv]; one command: `--exclude-newer-package <pkg>=false`; a project's own "
         "settings override the user uv.toml",
         commands=("uv",),
+        minimums={"exclude-newer": (0, 9, 17)},
     ),
 )  # fmt: skip

@@ -19,16 +19,25 @@ from honeyjar.files import atomic_create
 from honeyjar.harden import Kind, apply_actions, build_plan
 from honeyjar.scanner import run_scan
 from honeyjar.settings import CREATED_HEADER, TOOLS
-from tests.helpers import column_cells
+from tests.helpers import column_cells, fake_tools
 
 runner = CliRunner()
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
 
 
-def _installed(monkeypatch: pytest.MonkeyPatch, *commands: str) -> None:
-    monkeypatch.setattr(
-        harden_mod, "find_tool", lambda c: f"/usr/local/bin/{c}" if c in commands else None
-    )
+CURRENT = {"npm": "11.10.0", "pnpm": "11.0.0", "yarn": "", "bun": "1.3.0", "pip": "26.1",
+           "pip3": "26.1", "uv": "0.9.17"}  # fmt: skip
+
+
+@pytest.fixture
+def bin_dir(tmp_path: Path) -> Path:
+    return tmp_path / "bin"
+
+
+def _installed(monkeypatch: pytest.MonkeyPatch, bin_dir: Path, *commands: str) -> None:
+    """Install fake executables (current versions) for ``commands``."""
+    find = fake_tools(bin_dir, {c: CURRENT[c] for c in commands})
+    monkeypatch.setattr(harden_mod, "find_tool", find)
 
 
 def _cli(*args: str, answers: str = "", width: str = "200") -> Result:
@@ -52,8 +61,10 @@ def home(tmp_path: Path) -> Path:
     return home.resolve()
 
 
-def test_only_installed_tools_get_a_config(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _installed(monkeypatch, "npm", "uv", "pip3")
+def test_only_installed_tools_get_a_config(
+    home: Path, monkeypatch: pytest.MonkeyPatch, bin_dir: Path
+) -> None:
+    _installed(monkeypatch, bin_dir, "npm", "uv", "pip3")
     _, _, plan = _plan(home)
     created = [(a.path.relative_to(home).as_posix(), a.change) for a in plan.actions]
     assert created == [
@@ -74,8 +85,10 @@ def test_nothing_created_when_no_tools_are_installed(home: Path) -> None:
     assert plan.actions == []
 
 
-def test_existing_config_is_edited_not_created(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _installed(monkeypatch, "npm")
+def test_existing_config_is_edited_not_created(
+    home: Path, monkeypatch: pytest.MonkeyPatch, bin_dir: Path
+) -> None:
+    _installed(monkeypatch, bin_dir, "npm")
     (home / ".npmrc").write_text("registry=https://registry.npmjs.org/\n")
     _, _, plan = _plan(home)
     [action] = plan.actions
@@ -95,12 +108,13 @@ def test_existing_config_is_edited_not_created(home: Path, monkeypatch: pytest.M
 def test_platform_specific_locations(
     home: Path,
     monkeypatch: pytest.MonkeyPatch,
+    bin_dir: Path,
     platform: str,
     pip_folder: bool,
     pnpm_path: str,
     pip_path: str,
 ) -> None:
-    _installed(monkeypatch, "pnpm", "pip")
+    _installed(monkeypatch, bin_dir, "pnpm", "pip")
     if pip_folder:
         (home / "Library/Application Support/pip").mkdir(parents=True)
     _, _, plan = _plan(home, platform)
@@ -108,9 +122,9 @@ def test_platform_specific_locations(
 
 
 def test_dry_run_creates_nothing_and_marks_creation(
-    home: Path, monkeypatch: pytest.MonkeyPatch
+    home: Path, monkeypatch: pytest.MonkeyPatch, bin_dir: Path
 ) -> None:
-    _installed(monkeypatch, "npm", "bun")
+    _installed(monkeypatch, bin_dir, "npm", "bun")
     result = _cli("harden", "--home", str(home))
     text = _plain(result)
     assert not (home / ".npmrc").exists()
@@ -124,8 +138,10 @@ def test_dry_run_creates_nothing_and_marks_creation(
     assert "#1 npm. Trade-off:" in text
 
 
-def test_apply_creates_and_undo_deletes(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _installed(monkeypatch, "npm", "uv", "pnpm", "yarn", "bun", "pip")
+def test_apply_creates_and_undo_deletes(
+    home: Path, monkeypatch: pytest.MonkeyPatch, bin_dir: Path
+) -> None:
+    _installed(monkeypatch, bin_dir, "npm", "uv", "pnpm", "yarn", "bun", "pip")
     monkeypatch.setattr(keychain, "default_store", lambda: None)  # no backup needed
     before = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
     applied = _plain(_cli("harden", "--home", str(home), "--apply", answers="a\n"))
@@ -161,9 +177,9 @@ def test_apply_creates_and_undo_deletes(home: Path, monkeypatch: pytest.MonkeyPa
 
 
 def test_undo_keeps_a_created_file_that_was_edited(
-    home: Path, monkeypatch: pytest.MonkeyPatch
+    home: Path, monkeypatch: pytest.MonkeyPatch, bin_dir: Path
 ) -> None:
-    _installed(monkeypatch, "npm")
+    _installed(monkeypatch, bin_dir, "npm")
     _cli("harden", "--home", str(home), "--apply", answers="a\n")
     (home / ".npmrc").write_text("registry=https://example.com/\n")
     refused = _cli("undo", "--home", str(home))
@@ -175,9 +191,9 @@ def test_undo_keeps_a_created_file_that_was_edited(
 
 
 def test_created_folders_with_new_content_are_kept(
-    home: Path, monkeypatch: pytest.MonkeyPatch
+    home: Path, monkeypatch: pytest.MonkeyPatch, bin_dir: Path
 ) -> None:
-    _installed(monkeypatch, "uv")
+    _installed(monkeypatch, bin_dir, "uv")
     _cli("harden", "--home", str(home), "--apply", answers="a\n")
     (home / ".config/uv/other.toml").write_text("x = 1\n")
     _cli("undo", "--home", str(home))
@@ -186,9 +202,9 @@ def test_created_folders_with_new_content_are_kept(
 
 
 def test_file_appearing_after_planning_is_skipped(
-    home: Path, monkeypatch: pytest.MonkeyPatch
+    home: Path, monkeypatch: pytest.MonkeyPatch, bin_dir: Path
 ) -> None:
-    _installed(monkeypatch, "npm")
+    _installed(monkeypatch, bin_dir, "npm")
     ctx, backups, plan = _plan(home)
     (home / ".npmrc").write_text("mine\n")
     outcome = apply_actions(plan.actions, ctx, backups)
@@ -197,9 +213,9 @@ def test_file_appearing_after_planning_is_skipped(
 
 
 def test_symlinked_parent_folder_is_skipped(
-    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bin_dir: Path
 ) -> None:
-    _installed(monkeypatch, "uv")
+    _installed(monkeypatch, bin_dir, "uv")
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     (home / ".config").rmdir()
@@ -210,8 +226,10 @@ def test_symlinked_parent_folder_is_skipped(
     assert list(elsewhere.iterdir()) == []
 
 
-def test_interrupted_create_can_be_undone(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _installed(monkeypatch, "uv")
+def test_interrupted_create_can_be_undone(
+    home: Path, monkeypatch: pytest.MonkeyPatch, bin_dir: Path
+) -> None:
+    _installed(monkeypatch, bin_dir, "uv")
     ctx, backups, plan = _plan(home)
 
     def crash(*_args: object, **_kwargs: object) -> None:

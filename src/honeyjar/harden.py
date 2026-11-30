@@ -27,7 +27,8 @@ from honeyjar.detectors.base import ScanContext, SourceFile
 from honeyjar.detectors.history import HistoryDetector
 from honeyjar.files import UnsafePathError, atomic_create, atomic_write, write_private
 from honeyjar.models import PathView, ScanResult
-from honeyjar.settings import CREATED_HEADER, TOOLS
+from honeyjar.settings import CREATED_HEADER, TOOLS, Edit, ToolSettings
+from honeyjar.versions import show, tool_version
 
 #: Folders that hold credentials and should be private to their owner.
 CREDENTIAL_DIRS = (
@@ -148,9 +149,9 @@ def _history_edit(path: Path, ctx: ScanContext) -> ContentEdit:
     return edit
 
 
-def _settings_edit(tool_edit: Callable[[str], tuple[str, list[str]]]) -> ContentEdit:
+def _settings_edit(tool_edit: Edit, skip: frozenset[str]) -> ContentEdit:
     def edit(data: bytes) -> bytes:
-        return tool_edit(data.decode("utf-8"))[0].encode("utf-8")
+        return tool_edit(data.decode("utf-8"), skip)[0].encode("utf-8")
 
     return edit
 
@@ -158,6 +159,49 @@ def _settings_edit(tool_edit: Callable[[str], tuple[str, list[str]]]) -> Content
 def _line_list(indexes: list[int]) -> str:
     shown = ", ".join(str(i + 1) for i in indexes[:6])
     return shown + (", …" if len(indexes) > 6 else "")
+
+
+#: In a skip set: leave the whole tool alone.
+SKIP_TOOL = "*"
+
+
+def _version_gate(tool: ToolSettings) -> tuple[bool, frozenset[str], list[AdviceItem]]:
+    """Whether the tool is installed, settings its version cannot use, and advice about it.
+
+    Yarn is never run (``check_version`` is False): a Corepack shim may download it.
+    """
+    executable = next((found for c in tool.commands if (found := find_tool(c))), None)
+    if executable is None:
+        return False, frozenset(), []
+    if not tool.check_version or not (tool.minimums or tool.tool_minimum):
+        return True, frozenset(), []
+    version = tool_version(executable)
+    if version is None:
+        gated = {SKIP_TOOL} if tool.tool_minimum else set(tool.minimums)
+        return True, frozenset(gated), [AdviceItem(
+            f"{tool.tool} version unknown",
+            f"`{Path(executable).name} --version` did not report a version, so honeyjar skipped "
+            f"the {tool.tool} settings that need a minimum version. Check the version yourself.",
+        )]  # fmt: skip
+    if tool.tool_minimum and version < tool.tool_minimum:
+        return True, frozenset({SKIP_TOOL}), [AdviceItem(
+            f"Upgrade {tool.tool} to {show(tool.tool_minimum)} to enable its settings",
+            f"{tool.tool} {show(version)} is installed. honeyjar writes the global config file "
+            f"that {tool.tool} {show(tool.tool_minimum)} and later read. With your version, "
+            "`pnpm config set minimumReleaseAge 10080 --location=user` lets pnpm write the "
+            "setting where it reads it, if your version supports it.",
+        )]  # fmt: skip
+    skip: set[str] = set()
+    notes: list[AdviceItem] = []
+    for key, minimum in tool.minimums.items():
+        if version < minimum:
+            skip.add(key)
+            notes.append(AdviceItem(
+                f"Upgrade {tool.tool} to {show(minimum)} to enable {key}",
+                f"{tool.tool} {show(version)} is installed; {key} needs {show(minimum)} or later, "
+                "so honeyjar left it out.",
+            ))  # fmt: skip
+    return True, frozenset(skip), notes
 
 
 def _constant(data: bytes) -> ContentEdit:
@@ -217,6 +261,10 @@ def build_plan(
     # Package-manager settings: edit existing user configs; create one for tools
     # that are installed but have none. Tools that are not installed are skipped.
     for tool in TOOLS:
+        installed, skip, notes = _version_gate(tool)
+        advice += notes
+        if SKIP_TOOL in skip:
+            continue
         for rel in tool.paths:
             path = home / rel
             if not os.path.lexists(path):
@@ -231,7 +279,7 @@ def build_plan(
                 break
             data = path.read_bytes()
             try:
-                _, changes = tool.edit(data.decode("utf-8"))
+                _, changes = tool.edit(data.decode("utf-8"), skip)
             except Exception as exc:  # parser errors vary; content is never shown
                 advice.append(AdviceItem(
                     f"{tool.tool} settings",
@@ -240,13 +288,15 @@ def build_plan(
                 break
             if changes:
                 add(Kind.SETTINGS, path, "set " + ", ".join(changes),
-                    f"{tool.tool}: {tool.reason}", edit=_settings_edit(tool.edit),
+                    f"{tool.tool}: {tool.reason}", edit=_settings_edit(tool.edit, skip),
                     planned_hash=hasher(data), note=tool.note)  # fmt: skip
             break
         else:
-            if any(find_tool(command) for command in tool.commands):
+            if installed:
                 path = home / tool.create_path(home, platform)
-                content, changes = tool.edit(CREATED_HEADER)
+                content, changes = tool.edit(CREATED_HEADER, skip)
+                if not changes:
+                    continue
                 listed = ", ".join(changes)
                 add(Kind.SETTINGS, path, f"creates file with {listed}",
                     f"{tool.tool} is installed but has no user config: {tool.reason}",
