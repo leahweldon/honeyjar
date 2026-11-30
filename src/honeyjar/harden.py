@@ -69,6 +69,8 @@ class Action:
     done: str | None = None
     #: The action creates a new file (undo deletes it) instead of editing one.
     creates: bool = False
+    #: Left out unless chosen explicitly with --only (its side effects reach further).
+    opt_in_only: bool = False
 
     @property
     def needs_backup(self) -> bool:
@@ -289,7 +291,8 @@ def build_plan(
             if changes:
                 add(Kind.SETTINGS, path, "set " + ", ".join(changes),
                     f"{tool.tool}: {tool.reason}", edit=_settings_edit(tool.edit, skip),
-                    planned_hash=hasher(data), note=tool.note)  # fmt: skip
+                    planned_hash=hasher(data), note=tool.note,
+                    opt_in_only=tool.opt_in_only)  # fmt: skip
             break
         else:
             if installed:
@@ -301,7 +304,7 @@ def build_plan(
                 add(Kind.SETTINGS, path, f"creates file with {listed}",
                     f"{tool.tool} is installed but has no user config: {tool.reason}",
                     edit=_constant(content.encode("utf-8")), creates=True, note=tool.note,
-                    done=f"created with {listed}")  # fmt: skip
+                    done=f"created with {listed}", opt_in_only=tool.opt_in_only)  # fmt: skip
 
     # Shell history: lines that contain detected secrets.
     history_files = sorted({f.path for f in result.findings if f.source == "history"})
@@ -338,6 +341,14 @@ def _advice(result: ScanResult, ctx: ScanContext, has_history: bool) -> list[Adv
             "Building a source distribution runs its code. `only-binary = :all:` in pip.conf "
             "refuses source builds, but packages without wheels will then fail to install.",
         ))  # fmt: skip
+    if os.path.lexists(ctx.home / TOOLS[5].paths[0]) or find_tool("uv"):
+        items.append(AdviceItem(
+            "uv cooldown per project",
+            'Add `exclude-newer = "1 week"` under [tool.uv] in a project\'s pyproject.toml '
+            "instead of a user-level setting. uv records the computed cutoff in that project's "
+            "uv.lock and moves it only on `uv lock --upgrade` or `--refresh`, so other projects "
+            "and existing lockfiles are unaffected.",
+        ))  # fmt: skip
     if os.path.lexists(ctx.home / TOOLS[5].paths[0]):
         items.append(AdviceItem(
             "uv builds",
@@ -352,9 +363,12 @@ def _advice(result: ScanResult, ctx: ScanContext, has_history: bool) -> list[Adv
 
 
 def select(actions: Sequence[Action], only: str | None) -> list[Action]:
-    """Actions chosen by ``--only`` (``1,3,5-7``); all of them when None."""
+    """Actions chosen by ``--only`` (``1,3,5-7``).
+
+    Without ``--only``, every action except opt-in-only ones.
+    """
     if only is None:
-        return list(actions)
+        return [a for a in actions if not a.opt_in_only]
     wanted: set[int] = set()
     for part in only.split(","):
         part = part.strip()

@@ -98,7 +98,8 @@ def test_plan_from_fixture(home: Path) -> None:
     assert actions[10].change == "remove 2 lines (2, 3)"
     assert all(a.needs_backup for a in plan.actions if a.kind is not Kind.PERMISSIONS)
     titles = [item.title for item in plan.advice]
-    assert titles[:3] == ["Shell history", "pip builds", "uv builds"]
+    assert titles[:4] == ["Shell history", "pip builds", "uv cooldown per project", "uv builds"]
+    assert [a.id for a in plan.actions if a.opt_in_only] == [9]
     assert "github oauth token (1)" in titles
 
 
@@ -147,7 +148,8 @@ def test_findings_outside_home_are_advice(home: Path, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("only", "ids"), [(None, list(range(1, 12))), ("1,3", [1, 3]), ("2-4, 11", [2, 3, 4, 11])]
+    ("only", "ids"),
+    [(None, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11]), ("1,3", [1, 3]), ("2-4, 9", [2, 3, 4, 9])],
 )
 def test_select(home: Path, only: str | None, ids: list[int]) -> None:
     _, _, plan = _plan(home)
@@ -213,7 +215,7 @@ def test_settings_actions_explain_trade_offs_and_opt_ins(home: Path) -> None:
         (6, "yarn", "dependenciesMeta"),
         (7, "bun", "bun pm trust <pkg>"),
         (8, "pip", "--uploaded-prior-to <ISO date>"),
-        (9, "uv", "--exclude-newer-package <pkg>=false"),
+        (9, "uv", "--exclude-newer false"),
     ]:
         line = next(ln for ln in notes.splitlines() if ln.strip().startswith(f"#{action_id} "))
         assert line.strip().startswith(f"#{action_id} {tool}. Trade-off:")
@@ -240,7 +242,8 @@ def test_apply_all_then_undo_restores_everything(home: Path) -> None:
     result = _cli("harden", "--home", str(home), "--apply", answers="a\n")
     assert result.exit_code == 0, result.output
     text = _plain(result)
-    assert "Applied 11 of 11 actions in run" in text
+    assert "Applied 10 of 10 actions in run" in text
+    assert "exclude-newer" not in (home / ".config/uv/uv.toml").read_text()
     assert re.search(
         r"Score 12 → \d+ \(\+\d+\)\. Snapshots \S+ \(before\) and \S+ \(after\)\.", text
     )
@@ -275,9 +278,9 @@ def test_apply_is_idempotent(home: Path) -> None:
     _cli("harden", "--home", str(home), "--apply", answers="a\n")
     after_first = tree_state(home, include_honeyjar=False)
     _, _, plan = _plan(home)
-    assert plan.actions == []
+    assert [a.id for a in plan.actions] == [1]  # only the opt-in uv action is left
+    assert plan.actions[0].opt_in_only
     second = _cli("harden", "--home", str(home), "--apply")
-    assert "Nothing to change" in _plain(second)
     assert "Nothing to apply." in _plain(second)
     assert tree_state(home, include_honeyjar=False) == after_first
     assert len(list_runs(home)[0]) == 1
@@ -329,7 +332,7 @@ def test_no_keychain_refuses_content_changes(home: Path, monkeypatch: pytest.Mon
     npmrc = (home / ".npmrc").read_bytes()
     result = _cli("harden", "--home", str(home), "--apply", answers="a\n")
     assert "No OS keychain is available" in result.output
-    assert "Skipping #4, #5, #6, #7, #8, #9, #10, #11." in _plain(result)
+    assert "Skipping #4, #5, #6, #7, #8, #10, #11." in _plain(result)
     assert "Applied 3 of 3 actions" in _plain(result)
     assert (home / ".npmrc").read_bytes() == npmrc
     assert (home / ".netrc").stat().st_mode & 0o777 == 0o600
@@ -549,11 +552,26 @@ def test_only_marks_unselected_actions(home: Path) -> None:
     assert statuses[0] == "selected"
     assert statuses[3] == "selected"
     assert statuses[1] == "skipped (not selected)"
+    assert statuses[8] == "opt-in: add with --only 9"
     assert statuses.count("selected") == 2
-    assert statuses.count("skipped (not selected)") == len(statuses) - 2
+    assert statuses.count("skipped (not selected)") == len(statuses) - 3
 
 
 def test_no_status_column_when_everything_is_selected(home: Path) -> None:
+    (home / ".config/uv/uv.toml").unlink()  # its action is opt-in, so not selected by default
     text = _plain(_cli("harden", "--home", str(home)))
     header = next(line for line in text.splitlines() if "Reversible" in line)
     assert "Status" not in header
+
+
+def test_user_level_uv_cooldown_is_opt_in(home: Path) -> None:
+    text = _plain(_cli("harden", "--home", str(home)))
+    assert column_cells(text, "Status", None, "#")[8] == "opt-in: add with --only 9"
+    notes = text.split("Trade-offs and how to opt back in", 1)[1]
+    assert "applies to every uv project" in notes
+    assert "Prefer a per-project cooldown" in notes
+    assert 'Add `exclude-newer = "1 week"` under [tool.uv]' in text
+    _cli("harden", "--home", str(home), "--apply", answers="a\n")
+    assert "exclude-newer" not in (home / ".config/uv/uv.toml").read_text()
+    applied = _plain(_cli("harden", "--home", str(home), "--apply", "--only", "1", answers="y\n"))
+    assert 'applied #1: ~/.config/uv/uv.toml set exclude-newer = "1 week"' in applied

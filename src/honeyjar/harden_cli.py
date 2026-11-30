@@ -60,7 +60,7 @@ def render_plan(
                 _reversible(action),
             ]
             if show_status:
-                row.append(_status(action.id in chosen))
+                row.append(_status(action, action.id in chosen))
             table.add_row(*row)
         console.print(Text("Plan", style="bold"))
         console.print(table)
@@ -77,9 +77,11 @@ def render_plan(
             console.print(Text.assemble("  ", (item.title, "bold"), f": {item.text}"))
 
 
-def _status(chosen: bool) -> Text:
+def _status(action: Action, chosen: bool) -> Text:
     if chosen:
         return Text("selected")
+    if action.opt_in_only:
+        return Text(f"opt-in: add with --only {action.id}", style="yellow")
     return Text("skipped (not selected)", style="dim")
 
 

@@ -150,23 +150,23 @@ def test_apply_creates_and_undo_deletes(
     npmrc = home / ".npmrc"
     assert npmrc.read_text() == CREATED_HEADER + "ignore-scripts=true\nmin-release-age=7\n"
     assert npmrc.stat().st_mode & 0o777 == 0o600
-    assert (home / ".config/uv").stat().st_mode & 0o777 == 0o700
-    assert (home / ".config/uv/uv.toml").read_text().endswith('exclude-newer = "1 week"\n')
+    assert (home / ".config/pip").stat().st_mode & 0o777 == 0o700
+    assert not (home / ".config/uv").exists()  # the user-level uv cutoff is opt-in
     pnpm = home / next(t for t in TOOLS if t.tool == "pnpm").create_path(home, sys.platform)
     assert pnpm.read_text().startswith(CREATED_HEADER)
     assert (home / ".yarnrc.yml").read_text() == CREATED_HEADER + "npmMinimalAgeGate: 1w\n"
     [run], _ = list_runs(home)
     assert all(e.created for e in run.entries)
-    assert [e.created_dirs for e in run.entries if e.path == ".config/uv/uv.toml"] == [
-        [".config/uv"]
+    assert [e.created_dirs for e in run.entries if e.path == ".config/pip/pip.conf"] == [
+        [".config/pip"]
     ]
 
     again = _plain(_cli("harden", "--home", str(home)))
-    assert "Nothing to change" in again
+    assert column_cells(again, "Status", None, "#") == ["opt-in: add with --only 1"]
 
     undone = _plain(_cli("undo", "--home", str(home)))
     assert "deleted ~/.npmrc, which honeyjar created" in undone
-    assert "deleted ~/.config/uv/uv.toml, which honeyjar created" in undone
+    assert "deleted ~/.config/pip/pip.conf, which honeyjar created" in undone
     after = sorted(
         p.relative_to(home).as_posix()
         for p in home.rglob("*")
@@ -194,7 +194,7 @@ def test_created_folders_with_new_content_are_kept(
     home: Path, monkeypatch: pytest.MonkeyPatch, bin_dir: Path
 ) -> None:
     _installed(monkeypatch, bin_dir, "uv")
-    _cli("harden", "--home", str(home), "--apply", answers="a\n")
+    _cli("harden", "--home", str(home), "--apply", "--only", "1", answers="y\n")
     (home / ".config/uv/other.toml").write_text("x = 1\n")
     _cli("undo", "--home", str(home))
     assert not (home / ".config/uv/uv.toml").exists()

@@ -49,6 +49,8 @@ class ToolSettings:
     tool_minimum: Version | None = None
     #: False for tools honeyjar must never run (Yarn: a Corepack shim may download it).
     check_version: bool = True
+    #: Planned but never applied unless selected explicitly with --only.
+    opt_in_only: bool = False
 
     def create_path(self, home: Path, platform: str) -> str:
         """Where to create the per-user config when the tool has none."""
@@ -340,12 +342,15 @@ TOOLS: Sequence[ToolSettings] = (
     ),
     ToolSettings(
         "uv", (".config/uv/uv.toml",), edit_uv_toml,
-        "hold back uploads newer than 1 week (relative values need uv 0.9.17+)",
-        trade_off="new releases, including urgent fixes, are invisible for a week",
-        opt_in="exempt packages: `exclude-newer-package = { <pkg> = false }` in uv.toml or "
-        "[tool.uv]; one command: `--exclude-newer-package <pkg>=false`; a project's own "
-        "settings override the user uv.toml",
+        "hold back uploads newer than 1 week in EVERY uv project on this machine "
+        "(relative values need uv 0.9.17+); opt-in only",
+        trade_off="a user-level cutoff applies to every uv project: a project whose uv.lock "
+        "includes packages newer than the cutoff can fail to resolve (uv reports a global "
+        "exclude-newer cutoff). Prefer a per-project cooldown (see advice)",
+        opt_in="exempt one project: `exclude-newer = false` in its [tool.uv]; one command: "
+        "`--exclude-newer false`; exempt packages: `exclude-newer-package = { <pkg> = false }`",
         commands=("uv",),
         minimums={"exclude-newer": (0, 9, 17)},
+        opt_in_only=True,
     ),
 )  # fmt: skip
