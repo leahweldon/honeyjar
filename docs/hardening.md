@@ -18,8 +18,17 @@ are listed separately under **Advice (not automated)** and are never done for
 you. With `q`, honeyjar stops asking and applies only the actions already
 answered `y`.
 
+When `--only` leaves actions out, or the plan has opt-in actions, a
+**Status** column shows each row as `selected`, `skipped (not selected)` or
+`opt-in: add with --only N`. Opt-in actions are never applied by `--apply`
+or `a` (all). They run only when you name them with `--only`.
+
 After `--apply`, honeyjar saves a snapshot of the state before and after the
-run (as `scan --save` does) and prints the score change.
+run (as `scan --save` does) and prints the score change. Package-manager
+settings reduce future risk but do not remove existing credentials. When no
+finding was fixed, added or changed risk, honeyjar says the score stays the
+same and why, rather than printing an unchanged score as if nothing had
+happened. See [scoring.md](scoring.md#what-the-score-does-not-measure).
 
 ## Actions
 
@@ -67,7 +76,7 @@ that folder already exists, as pip itself decides. For Bun, honeyjar uses
 | Yarn (Berry) | `~/.yarnrc.yml` | `enableScripts: false` if it was `true`; `npmMinimalAgeGate: "1w"` if unset | Third-party postinstall scripts stay off (Yarn's default); 1-week cooldown |
 | Bun | `~/.bunfig.toml` | `[install] minimumReleaseAge = 604800` (seconds) | 7-day cooldown; Bun already runs dependency lifecycle scripts only for trusted packages |
 | pip | `~/.config/pip/pip.conf`, `~/Library/Application Support/pip/pip.conf` or `~/.pip/pip.conf` (first that exists) | `[global] uploaded-prior-to = P7D` | Only files uploaded at least 7 days ago |
-| uv | `~/.config/uv/uv.toml` | `exclude-newer = "1 week"` if unset | Only files uploaded at least a week ago |
+| uv | `~/.config/uv/uv.toml` | `exclude-newer = "1 week"` if unset. **Opt-in only**, see below | Only files uploaded at least a week ago, in every uv project |
 
 - **Why:** compromised package versions are usually caught and removed within
   hours or days, so a cooldown skips the window when a poisoned release is
@@ -93,9 +102,75 @@ that folder already exists, as pip itself decides. For Bun, honeyjar uses
   `no-build = true` stop source builds from running code. They also break
   packages that have no wheels, so they are left to you.
 
-Minimum versions (npm 11.10, Yarn 4.10, pip 26.1 for relative values, uv
-0.9.17 for relative values) come from release notes and the secondary
-sources below. The official pages do not state them.
+#### Version checks
+
+For each installed tool, honeyjar reads its version and leaves out settings
+that version does not support. Each one left out becomes an advice item:
+"Upgrade <tool> to X to enable <setting>".
+
+| Tool | Requirement | Source |
+| --- | --- | --- |
+| npm | `min-release-age`: npm 11.10.0 | [npm changelog](https://github.com/npm/cli/blob/latest/CHANGELOG.md), 11.10.0: "add min-release-age" |
+| pip | relative `uploaded-prior-to` (`P7D`): pip 26.1 | [pip news](https://pip.pypa.io/en/stable/news/), 26.1: "Allow `--uploaded-prior-to` to accept a duration in days" |
+| uv | relative `exclude-newer` (`1 week`): uv 0.9.17 | [uv 0.9.x changelog](https://github.com/astral-sh/uv/blob/main/changelogs/0.9.x.md): "Add support for relative durations in `exclude-newer`" |
+| Bun | `minimumReleaseAge`: Bun 1.3.0 | [Bun 1.3 release post](https://bun.com/blog/bun-v1.3), "Minimum release age" |
+| pnpm | global `config.yaml`: pnpm 11 | Secondary sources only; no official release note found. With older pnpm, honeyjar leaves pnpm alone and suggests `pnpm config set minimumReleaseAge 10080 --location=user` |
+| Yarn | not checked | honeyjar never runs `yarn`: with Corepack, `yarn --version` can download Yarn. The plan warns that Yarn before 4.10 rejects `npmMinimalAgeGate` (secondary source) |
+
+How the check runs:
+
+- `<tool> --version` is run by its absolute path from `PATH`, with stdin
+  closed and a 3-second timeout.
+- It runs in its own process group, and the whole group is killed on
+  timeout, so a stuck child process cannot keep honeyjar waiting.
+- `COREPACK_ENABLE_NETWORK=0` is set, so a Corepack shim for npm or pnpm cannot
+  download anything.
+- If no version is reported, the settings that need a minimum version are left
+  out and the advice says so.
+- Tools that are only configured, not on `PATH`, are not checked.
+
+#### uv: why the user-level cooldown is opt-in
+
+A user-level `exclude-newer` in `~/.config/uv/uv.toml` applies to every uv
+project on the machine. A real-machine run showed the cost. In a project whose
+`uv.lock` already contained packages published after the cutoff, `uv run`
+re-resolved against the cutoff ("Resolving despite existing lockfile: Global
+exclude-newer cutoff set"). It then failed, because the project required
+versions newer than the cutoff (`tomlkit>=0.15.3`).
+
+What uv's documentation says
+([resolution: dependency cooldowns](https://docs.astral.sh/uv/concepts/resolution/)):
+
+- With a relative duration, "the timestamp is included in the lockfile. uv
+  will not update the lockfile when the current time changes, instead, uv will
+  update the timestamp when a new resolution is performed, e.g., when
+  `--upgrade` or `--refresh` is used."
+- "To disable a global cutoff from a lower-priority configuration source, pass
+  `--exclude-newer false`, set `UV_EXCLUDE_NEWER=false`, or set
+  `exclude-newer = false` in a higher-priority configuration file."
+- Project configuration takes precedence over the user-level file
+  ([configuration files](https://docs.astral.sh/uv/concepts/configuration-files/)).
+- The docs do not describe a setting that applies a cutoff to new resolutions
+  only, nor the re-resolution of an existing lockfile shown above. That part
+  is observed behaviour, not documented behaviour.
+
+So honeyjar plans the user-level setting but marks it `opt-in`. It is applied
+only if you select it with `--only`, and its note explains the risk. The
+recommended alternative, listed as advice, is a per-project cooldown:
+
+```toml
+# pyproject.toml
+[tool.uv]
+exclude-newer = "1 week"
+```
+
+uv records the computed cutoff in that project's `uv.lock` and moves it only
+on `uv lock --upgrade` or `--refresh`, so other projects and existing
+lockfiles are unaffected. If you do opt in to the user-level setting and a
+locked project breaks, either:
+
+- add `exclude-newer = false` under `[tool.uv]` in that project, or
+- run the command with `--exclude-newer false`.
 
 #### Trade-offs and opting back in
 
@@ -115,7 +190,7 @@ package that needs the fix, rather than turning the cooldown off.
 
 | Tool | Allow a package's install scripts | Skip the cooldown for a package or one command |
 | --- | --- | --- |
-| npm | One install: `npm install --ignore-scripts=false`. One package after installing: `npm rebuild <pkg> --ignore-scripts=false`. One project: `ignore-scripts=false` in that project's `.npmrc` (project settings override `~/.npmrc`). | `min-release-age-exclude[]=<pkg or glob>` in `.npmrc` (repeat the line for more packages). |
+| npm | One install: `npm install --ignore-scripts=false`. One package after installing: `npm rebuild <pkg> --ignore-scripts=false`. One project: `ignore-scripts=false` in that project's `.npmrc` (project settings override `~/.npmrc`). | `min-release-age-exclude[]=<pkg or glob>` in `.npmrc` (repeat the line for more packages); npm 12 or later ([changelog](https://github.com/npm/cli/blob/latest/CHANGELOG.md), 12.0.0-pre.1). |
 | pnpm | `pnpm approve-builds <pkg>`, which records `allowBuilds: { <pkg>: true }` in `pnpm-workspace.yaml` (pnpm 11; pnpm 10 used `onlyBuiltDependencies`). | `minimumReleaseAgeExclude: [<pkg>]` in `pnpm-workspace.yaml` or the global `config.yaml`; entries can be names, `@scope/*` patterns or exact versions. |
 | Yarn | `"dependenciesMeta": { "<pkg>": { "built": true } }` in the root `package.json`. With `enableScripts: false` only packages marked `built: true` are built. | `npmPreapprovedPackages: [<pkg or glob>]` in the project's `.yarnrc.yml`. Yarn documents it as excluding packages from "all of the package gates". |
 | Bun | `bun pm trust <pkg>`, or `"trustedDependencies": [...]` in `package.json`. Defining the list replaces Bun's built-in allow list. | `minimumReleaseAgeExcludes = ["<pkg>"]` under `[install]` (names or exact versions), or `bun install --minimum-release-age-excludes <pkg>` for one install. |
@@ -227,9 +302,9 @@ Official documentation, checked November 2026:
 - macOS `security(1)` man page: `-i` reads commands from stdin; `create-keychain -p`
   is documented as insecure, so honeyjar's tests send that password on stdin too.
 
-Secondary sources for minimum versions:
+Release notes for minimum versions: see the table under
+[Version checks](#version-checks). For the two without an official release
+note, the secondary sources are:
 
-- npm 11.10.0 added `min-release-age`: [Brandon Pugh](https://www.brandonpugh.com/til/node/package-version-cooldown/)
 - Yarn 4.10 added `npmMinimalAgeGate`: [lilting.ch](https://lilting.ch/en/articles/pnpm-11-minimum-release-age-default-shai-hulud-defense)
-- pip 26.1 added relative `uploaded-prior-to` values: [Seth Larson](https://sethmlarson.dev/pip-relative-dependency-cooldowns)
-- uv 0.9.17 added relative `exclude-newer` values: [astral-sh/uv#16814](https://github.com/astral-sh/uv/pull/16814)
+- pnpm 11 reads the global `config.yaml`: [lilting.ch](https://lilting.ch/en/articles/pnpm-11-minimum-release-age-default-shai-hulud-defense)
