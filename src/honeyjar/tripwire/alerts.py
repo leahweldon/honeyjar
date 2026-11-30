@@ -78,6 +78,11 @@ def run_notifier(argv: list[str]) -> None:
         )  # fmt: skip
 
 
+def notify_send() -> str | None:
+    """Path of notify-send, if installed. Tests replace this."""
+    return shutil.which("notify-send")
+
+
 def notify(title: str, message: str, platform: str | None = None) -> None:
     """Desktop notification: osascript on macOS, notify-send on Linux; no-op if missing."""
     if (platform or sys.platform) == "darwin":
@@ -85,7 +90,7 @@ def notify(title: str, message: str, platform: str | None = None) -> None:
         run_notifier(["/usr/bin/osascript", "-e", "on run argv",
                       "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
                       "-e", "end run", title, message])  # fmt: skip
-    elif sendr := shutil.which("notify-send"):
+    elif sendr := notify_send():
         run_notifier([sendr, "--urgency=critical", "--app-name=honeyjar", title, message])
 
 

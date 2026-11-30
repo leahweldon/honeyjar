@@ -134,7 +134,11 @@ def planted_identifiers() -> list[PlantedIdentifier]:
 
 @pytest.fixture(autouse=True)
 def notifications(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
-    """Record desktop notifications instead of showing them."""
+    """Record desktop notifications instead of showing them, on every OS.
+
+    notify-send counts as installed, so Linux runners without it record too.
+    """
     sent: list[list[str]] = []
     monkeypatch.setattr("honeyjar.tripwire.alerts.run_notifier", sent.append)
+    monkeypatch.setattr("honeyjar.tripwire.alerts.notify_send", lambda: "/usr/bin/notify-send")
     return sent

@@ -473,13 +473,11 @@ def test_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts.notify("title", 'quote " and $(x)', platform="darwin")
     assert sent[0][0] == "/usr/bin/osascript"
     assert sent[0][-2:] == ["title", 'quote " and $(x)']  # arguments, not script text
-    monkeypatch.setattr(
-        "honeyjar.tripwire.alerts.shutil.which", lambda _name: "/usr/bin/notify-send"
-    )
+    monkeypatch.setattr(alerts, "notify_send", lambda: "/usr/bin/notify-send")
     alerts.notify("title", "message", platform="linux")
     assert sent[1] == ["/usr/bin/notify-send", "--urgency=critical", "--app-name=honeyjar",
                        "title", "message"]  # fmt: skip
-    monkeypatch.setattr("honeyjar.tripwire.alerts.shutil.which", lambda _name: None)
+    monkeypatch.setattr(alerts, "notify_send", lambda: None)
     alerts.notify("title", "message", platform="linux")
     assert len(sent) == 2
 
