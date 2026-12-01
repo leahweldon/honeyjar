@@ -18,7 +18,7 @@ import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from honeyjar.detectors.parsers import load_ini, parse_dotenv
@@ -41,7 +41,17 @@ class Move:
     env: str
 
 
-Transform = Callable[[str], tuple[str, list[Move]]]
+Leave = Callable[[str], bool]
+
+
+def _keep_all(_value: str) -> bool:
+    return False
+
+
+class Transform(Protocol):
+    """Rewrite a file's text; ``leave`` names values to keep in place (tripwire decoys)."""
+
+    def __call__(self, text: str, *, leave: Leave = ...) -> tuple[str, list[Move]]: ...
 
 
 # --- storing in the vault ---------------------------------------------------------
@@ -90,7 +100,7 @@ def npm_names(host: str) -> tuple[str, str]:
     return name, "NPM_TOKEN_" + re.sub(r"[^A-Z0-9]", "_", host.upper())
 
 
-def migrate_npmrc(text: str) -> tuple[str, list[Move]]:
+def migrate_npmrc(text: str, *, leave: Leave = _keep_all) -> tuple[str, list[Move]]:
     """Replace literal ``_authToken`` values with ``${VAR?}`` references.
 
     ``${VAR?}`` makes npm use an empty value when the variable is unset,
@@ -104,7 +114,7 @@ def migrate_npmrc(text: str) -> tuple[str, list[Move]]:
         if not match:
             continue
         value = match.group(3).strip().strip("'\"")
-        if env_reference(value) or is_placeholder(value):
+        if env_reference(value) or is_placeholder(value) or leave(value):
             continue
         name, env = npm_names(match.group(2))
         moves.append(Move(name, value, env))
@@ -122,7 +132,7 @@ def pypi_name(section: str) -> str:
     return "pypi" if section == "pypi" else slug(f"pypi-{section}")
 
 
-def migrate_pypirc(text: str) -> tuple[str, list[Move]]:
+def migrate_pypirc(text: str, *, leave: Leave = _keep_all) -> tuple[str, list[Move]]:
     """Remove literal ``password`` lines; twine then reads ``TWINE_PASSWORD``."""
     config = load_ini(text)
     secrets: dict[str, str] = {}
@@ -130,7 +140,7 @@ def migrate_pypirc(text: str) -> tuple[str, list[Move]]:
         if section == "distutils" or not config.has_option(section, "password"):
             continue
         value = config.get(section, "password").strip()
-        if value and not env_reference(value) and not is_placeholder(value):
+        if value and not env_reference(value) and not is_placeholder(value) and not leave(value):
             secrets[section] = value
     if not secrets:
         return text, []
@@ -161,12 +171,12 @@ def _literal_secret(key: str, value: str) -> bool:
     )
 
 
-def migrate_shellrc(text: str) -> tuple[str, list[Move]]:
+def migrate_shellrc(text: str, *, leave: Leave = _keep_all) -> tuple[str, list[Move]]:
     """Replace ``export KEY=secret`` lines with a comment naming the vault item."""
     lines = text.splitlines(keepends=True)
     moves: list[Move] = []
     for number, key, value in parse_dotenv(text):
-        if "$" in value or "`" in value or not _literal_secret(key, value):
+        if "$" in value or "`" in value or not _literal_secret(key, value) or leave(value):
             continue
         name = slug(key)
         moves.append(Move(name, value, key))
@@ -208,12 +218,12 @@ def migrate_json(*, reference: bool) -> Transform:
     should be run under ``honeyjar exec``.
     """
 
-    def transform(text: str) -> tuple[str, list[Move]]:
+    def transform(text: str, *, leave: Leave = _keep_all) -> tuple[str, list[Move]]:
         data = json.loads(text)
         moves: list[Move] = []
         for holder, key in list(_walk_env(data)):
             value = holder[key]
-            if not _literal_secret(key, value):
+            if not _literal_secret(key, value) or leave(value):
                 continue
             moves.append(Move(slug(key), value, key))
             if reference:

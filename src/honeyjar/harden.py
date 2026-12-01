@@ -68,6 +68,7 @@ class Kind(StrEnum):
     SETTINGS = "settings"
     HISTORY = "history"
     MIGRATE = "migrate"
+    TRIPWIRE = "tripwire"
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,7 +171,8 @@ def history_lines(data: bytes, path: Path, ctx: ScanContext) -> list[int]:
     for index, raw in enumerate(lines):
         if not raw.strip():
             continue
-        src = SourceFile("history", path, raw.decode("utf-8", errors="replace"), key=ctx.key)
+        text = raw.decode("utf-8", errors="replace")
+        src = SourceFile("history", path, text, key=ctx.key, skip=ctx.decoys.fingerprints)
         detector.parse(src, ctx)
         if not src.findings:
             continue
@@ -214,6 +216,7 @@ _PREFIX = {
     Kind.HISTORY: "history",
     Kind.SETTINGS: "settings",
     Kind.MIGRATE: "migrate",
+    Kind.TRIPWIRE: "tripwire",
 }
 
 #: In a skip set: leave the whole tool alone.
@@ -692,23 +695,47 @@ def undo_run(
     for entry in reversed(run.entries):
         if entry.state == "restored":
             continue
-        try:
-            problem = _undo_one(entry, run, home, backups, force=force)
-            if problem is None:
-                problem = _undo_extras(entry, vault)
-        except (OSError, BackupError) as exc:
-            problem = _reason(exc)
+        problem = undo_entry(run, entry, home, backups, force=force, vault=vault, now=now)
         if problem is None:
-            entry.state = "restored"
             outcome.restored.append(entry)
         else:
             outcome.refused.append((entry, problem))
-        run.save()
+    return outcome
+
+
+def undo_entry(
+    run: Run,
+    entry: Entry,
+    home: Path,
+    backups: Backups,
+    *,
+    force: bool = False,
+    vault: Vault | None = None,
+    now: datetime | None = None,
+) -> str | None:
+    """Restore one entry of a run. Returns why it was refused, or None."""
+    try:
+        problem = _undo_one(entry, run, home, backups, force=force)
+        if problem is None:
+            problem = _undo_extras(entry, vault)
+    except (OSError, BackupError) as exc:
+        problem = _reason(exc)
+    if problem is None:
+        mark_restored(run, entry, now)
+    return problem
+
+
+def mark_restored(run: Run, entry: Entry, now: datetime | None = None) -> None:
+    """Record ``entry`` as restored, and the run as undone once every entry is."""
+    entry.state = "restored"
     if all(e.state == "restored" for e in run.entries):
         run.status = "undone"
         run.undone_at = (now or datetime.now(UTC)).astimezone(UTC).replace(microsecond=0)
-        run.save()
-    return outcome
+    run.save()
+
+
+def is_tripwire_run(run: Run) -> bool:
+    return bool(run.entries) and all(e.kind == Kind.TRIPWIRE.value for e in run.entries)
 
 
 def _undo_one(entry: Entry, run: Run, home: Path, backups: Backups, *, force: bool) -> str | None:
@@ -789,7 +816,7 @@ def _plan_migrations(
         if text is None:
             return
         try:
-            _, moves = transform(text)
+            _, moves = transform(text, leave=ctx.is_decoy_value)
         except ValueError:
             return
         if not moves:
@@ -912,7 +939,7 @@ def _apply_file_migration(
     path = action.path
     data = path.read_bytes()
     try:
-        new_text, moves = spec.transform(data.decode("utf-8"))
+        new_text, moves = spec.transform(data.decode("utf-8"), leave=ctx.is_decoy_value)
     except (UnicodeDecodeError, ValueError):
         raise _Skip("could not be parsed") from None
     if not moves:

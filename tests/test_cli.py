@@ -12,7 +12,8 @@ from honeyjar import __version__
 from honeyjar.cli import app, resolve_home
 
 COMMANDS = ["scan", "harden", "tripwire", "report"]
-STUBS = ["tripwire"]
+#: Commands that take --home, as argv prefixes.
+HOME_COMMANDS = [["scan"], ["harden"], ["report"], ["tripwire", "status"], ["tripwire", "plant"]]
 
 runner = CliRunner()
 
@@ -35,48 +36,22 @@ def test_version() -> None:
     assert output(result).strip() == f"honeyjar {__version__}"
 
 
-@pytest.mark.parametrize("command", COMMANDS)
-def test_command_help_documents_home(command: str) -> None:
-    result = runner.invoke(app, [command, "--help"])
+@pytest.mark.parametrize("command", HOME_COMMANDS)
+def test_command_help_documents_home(command: list[str]) -> None:
+    result = runner.invoke(app, [*command, "--help"])
     assert result.exit_code == 0
     assert "--home" in output(result)
 
 
-@pytest.mark.parametrize("command", STUBS)
-def test_command_uses_explicit_home(command: str, fake_home: Path) -> None:
-    result = runner.invoke(app, [command, "--home", str(fake_home)])
-    assert result.exit_code == 0, output(result)
-    assert "not implemented yet" in output(result)
-    assert f"Target home: {fake_home.resolve()}" in output(result)  # outside the real home
-
-
-@pytest.mark.parametrize("command", STUBS)
-def test_command_reads_home_from_env(
-    command: str, fake_home: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("HONEYJAR_HOME", str(fake_home))
-    result = runner.invoke(app, [command])
-    assert result.exit_code == 0, output(result)
-    assert f"Target home: {fake_home.resolve()}" in output(result)  # outside the real home
-
-
-@pytest.mark.parametrize("command", STUBS)
-def test_command_defaults_to_user_home(command: str, sandbox_home: Path) -> None:
-    result = runner.invoke(app, [command])
-    assert result.exit_code == 0, output(result)
-    assert "Target home: ~\n" in output(result)
-    assert str(sandbox_home) not in output(result)
-
-
-@pytest.mark.parametrize("command", COMMANDS)
-def test_command_rejects_missing_home(command: str, tmp_path: Path) -> None:
-    result = runner.invoke(app, [command, "--home", str(tmp_path / "missing")])
+@pytest.mark.parametrize("command", HOME_COMMANDS)
+def test_command_rejects_missing_home(command: list[str], tmp_path: Path) -> None:
+    result = runner.invoke(app, [*command, "--home", str(tmp_path / "missing")])
     assert result.exit_code != 0
 
 
-@pytest.mark.parametrize("command", COMMANDS)
-def test_command_rejects_file_as_home(command: str, fake_home: Path) -> None:
-    result = runner.invoke(app, [command, "--home", str(fake_home / ".npmrc")])
+@pytest.mark.parametrize("command", HOME_COMMANDS)
+def test_command_rejects_file_as_home(command: list[str], fake_home: Path) -> None:
+    result = runner.invoke(app, [*command, "--home", str(fake_home / ".npmrc")])
     assert result.exit_code != 0
 
 
@@ -87,10 +62,10 @@ def test_resolve_home(sandbox_home: Path, fake_home: Path) -> None:
 
 def test_module_entry_point(fake_home: Path) -> None:
     result = subprocess.run(  # noqa: S603
-        [sys.executable, "-m", "honeyjar", "tripwire", "--home", str(fake_home)],
+        [sys.executable, "-m", "honeyjar", "tripwire", "status", "--home", str(fake_home)],
         capture_output=True,
         text=True,
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert "not implemented yet" in result.stdout
+    assert "No decoys planted." in result.stdout

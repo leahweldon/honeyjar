@@ -31,7 +31,7 @@ predictable places, and installing a package can run arbitrary code.
 | Install scripts running on `npm install` and similar | `harden` disables install scripts where the tool supports it and sets a 7-day release cooldown, so freshly published malicious versions are skipped. |
 | Secrets kept in shell history | `harden` removes the history lines that contain them and recommends ignore-space settings. |
 | honeyjar's own changes going wrong | Dry run by default, confirmation per change, atomic edits, encrypted backups with the key in the OS keychain, and `honeyjar undo`. |
-| Silent harvesting | `tripwire` plants decoys; reading one raises a local alert, so you know to rotate. |
+| Silent harvesting | `tripwire` plants decoy credentials. Reading a watched decoy raises a local alert (live with inotify on Linux, at the next `tripwire check` on macOS), and a planted canarytokens.org AWS key emails you when it is used, so you know to rotate. |
 | honeyjar itself leaking secrets | No network access, redacted output only, no secret values in reports or logs. |
 | A shared report or snapshot used to guess secrets | Fingerprints are HMAC-SHA256 with a per-machine key that never leaves the machine, so guesses cannot be checked offline. |
 
@@ -53,7 +53,13 @@ predictable places, and installing a package can run arbitrary code.
   finding or tripwire suggests exposure, rotate the credential with its provider.
 - **Root or kernel compromise**, or an attacker who disables honeyjar.
 - **Targeted attackers who avoid decoys.** Tripwires catch broad harvesting,
-  not an attacker who reads only one specific file.
+  not an attacker who reads only one specific file, or one that reads
+  honeyjar's registry to learn which files are decoys.
+- **Reads honeyjar cannot see.** Reads while `tripwire watch` is not running,
+  reads by root that do not change access times, and on macOS anything
+  between checks beyond the first read. Detection is after the fact: an
+  alert means a decoy was read, not that the theft was stopped. See
+  [docs/tripwire.md](docs/tripwire.md#threat-model).
 - **Secrets outside the scanned locations**, such as browser sessions,
   password managers, CI systems and cloud consoles.
 - **Malicious code itself.** honeyjar does not inspect packages or block installs.

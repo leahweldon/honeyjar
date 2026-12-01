@@ -90,7 +90,9 @@ def protection(label: str, headers: list[str], body: str) -> Protection:
 def _identity_files(ctx: ScanContext) -> Iterable[Path]:
     config = ctx.home / ".ssh/config"
     try:
-        if not ctx.allowed(config) or config.stat().st_size > MAX_FILE_BYTES:
+        if not ctx.allowed(config) or ctx.is_decoy_file(config):
+            return
+        if config.stat().st_size > MAX_FILE_BYTES:
             return
         text = config.read_text(encoding="utf-8", errors="replace")
     except OSError:

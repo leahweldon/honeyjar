@@ -4,15 +4,15 @@ A local-first CLI that finds plaintext credentials on a developer machine in
 the places supply-chain malware looks for them, helps you lock them down, and
 plants decoys that warn you when something goes looking.
 
-> **Status:** early development. `scan`, `report`, `harden`, `vault` and `exec` work;
-> `tripwire` is a stub.
+> **Status:** early development. `scan`, `report`, `harden`, `vault`, `exec` and
+> `tripwire` work.
 >
 > **Supported platforms:** macOS and Linux. CI tests both (macos-latest and
 > ubuntu-latest). Windows is not supported: honeyjar relies on POSIX file
 > permissions, and its OS keychain backends are the macOS Keychain and the
 > Linux Secret Service.
 
-## What it will do
+## What it does
 
 | Command             | Purpose                                                                                                         |
 | ------------------- | --------------------------------------------------------------------------------------------------------------- |
@@ -20,7 +20,7 @@ plants decoys that warn you when something goes looking.
 | `honeyjar harden`   | Tighten credential file permissions, package-manager safety settings and shell history, and move plaintext tokens into the OS keychain. Dry run by default, encrypted backups, `honeyjar undo`. |
 | `honeyjar vault`    | Keep named secrets in the OS keychain: `store`, `list`, `rm`.                                                   |
 | `honeyjar exec`     | Run one command with vault secrets in its environment only.                                                     |
-| `honeyjar tripwire` | Plant decoy credentials that raise a local alert when read.                                                     |
+| `honeyjar tripwire` | Plant decoy credentials and raise a local alert when something reads them.                                      |
 | `honeyjar report`   | Score the machine's credential hygiene.                                                                         |
 
 Every command takes `--home <path>` (or `HONEYJAR_HOME`) to work on a
@@ -546,6 +546,112 @@ not found, 2 if a secret is missing). Everything the command starts sees the
 variable too, including install scripts, so use it for specific commands
 such as `npm publish`, not for `npm install` or a whole shell session.
 
+## Tripwire
+
+`honeyjar tripwire` plants decoy credentials where credential stealers look,
+and alerts you when something reads them. Nothing legitimate has a reason to
+open a decoy, so an alert means: assume your real credentials were read too,
+and rotate them.
+
+- **Decoys:** an extra AWS profile in `~/.aws/credentials`, a token for an
+  unused npm scope in `~/.npmrc`, a GitHub-token file in
+  `~/.config/release-bot/`, and a production-looking `.env` in a new project
+  folder. They have real token shapes but are provably fake: each carries a
+  tag only your machine can verify, and the GitHub-style ones fail GitHub's
+  checksum. Values are generated at run time; the registry in
+  `~/.honeyjar/tripwire/` keeps only fingerprints.
+- **Safe for real tools:** the AWS CLI uses a named profile only when asked,
+  npm sends a scope's token only to that scope's registry (on a `.internal`
+  host that never resolves), and no tool reads the decoy folders.
+- **Planting and removing** use harden's machinery: dry run by default,
+  `--apply` asks per decoy, existing files are backed up encrypted, and
+  `tripwire remove --apply` restores them.
+- **Detection:** on Linux, `tripwire watch` gets live inotify events (also as
+  a systemd user service). On macOS, `tripwire check` compares access times
+  against values it sets, and reports reads since the last check; run it
+  regularly (it exits 1 on a read). The AWS and npm decoys share a file with
+  real settings, so they are bait rather than watched; put a
+  [canarytokens.org](https://canarytokens.org) AWS key there with
+  `--canary-aws` to be emailed when it is used.
+- **Alerts:** a desktop notification plus an append-only log in
+  `~/.honeyjar/tripwire/alerts.log`. Known indexers, backup tools and
+  editors are logged but not alerted when the process is known.
+- **honeyjar never trips its own wires:** `scan`, `harden` and `report` skip
+  decoys without opening them.
+
+Demo on a copy of the fixture home. The AWS and npm decoys are left out here
+because adding them backs up existing files, which needs the keychain:
+
+```text
+$ honeyjar tripwire plant --home fake_home
+Decoys to plant
+  1  aws-profile:backup-admin
+     File       ~/.aws/credentials
+     Change     add profile [backup-admin]
+     Detection  bait only: shares a file with real settings
+     Why        AWS keys are the first thing credential stealers try. The AWS CLI uses a named profile only when asked for it.
+  2  npm-scope:@billing-internal
+     File       ~/.npmrc
+     Change     add registry and token for the unused scope @billing-internal
+     Detection  bait only: shares a file with real settings
+     Why        npm tokens let a worm publish poisoned versions of your packages. Packages in @billing-internal would install from https://npm.billing.internal/, which does not exist.
+  3  token-file:~/.config/release-bot/token
+     File       ~/.config/release-bot/token
+     Change     create a GitHub-token file
+     Detection  watched
+     Why        harvesters grep config folders for ghp_ tokens. No real tool uses this folder.
+  4  dotenv:~/projects/legacy-billing-api/.env
+     File       ~/projects/legacy-billing-api/.env
+     Change     create a production .env in a new project folder
+     Detection  watched
+     Why        harvesters search home folders for .env files. Tools that search parent folders for .env never look in a sibling folder.
+
+Dry run: nothing was planted. Plant with `honeyjar tripwire plant --apply`; choose kinds with `--only aws,npm,token-file,dotenv`.
+
+$ honeyjar tripwire plant --home fake_home --only token-file,dotenv --apply
+  planted token-file:~/.config/release-bot/token
+  planted dotenv:~/projects/legacy-billing-api/.env
+Planted 2 decoy(s) in run 20261130T220701Z. See them with `honeyjar tripwire status`, try the alert with `honeyjar tripwire test`, and remove them with `honeyjar tripwire remove --apply`.
+
+$ honeyjar tripwire test --home fake_home --no-notify
+Detection: access times
+simulated worm: read 2 files, found 4 credential-shaped strings
+  alert  token-file:~/.config/release-bot/token
+  alert  dotenv:~/projects/legacy-billing-api/.env
+Test passed: one alert per decoy read.
+
+$ cat fake_home/projects/legacy-billing-api/.env > /dev/null   # something reads a decoy
+
+$ honeyjar tripwire check --home fake_home --no-notify
+  2026-11-30 22:07:01 UTC  dotenv:~/projects/legacy-billing-api/.env read since the last check (access time)
+A decoy was touched. If it was not you, assume your real credentials were read too: rotate them, starting with the ones in the same places (docs/tripwire.md).
+
+$ honeyjar tripwire status --home fake_home
+ID                                          Planted (UTC)         Detection   State
+─────────────────────────────────────────────────────────────────────────────────────
+token-file:~/.config/release-bot/token      2026-11-30 22:07:01   watched     present
+dotenv:~/projects/legacy-billing-api/.env   2026-11-30 22:07:01   watched     present
+
+Detection: run `honeyjar tripwire check` to report reads since the last check (access times; see docs/tripwire.md for its limits).
+
+Recent alerts
+  2026-11-30 22:07:01 UTC  token-file:~/.config/release-bot/token read since the last check (access time) [test]
+  2026-11-30 22:07:01 UTC  dotenv:~/projects/legacy-billing-api/.env read since the last check (access time) [test]
+  2026-11-30 22:07:01 UTC  dotenv:~/projects/legacy-billing-api/.env read since the last check (access time)
+
+$ honeyjar tripwire remove --home fake_home --apply
+  token-file:~/.config/release-bot/token
+  dotenv:~/projects/legacy-billing-api/.env
+  removed token-file:~/.config/release-bot/token
+  removed dotenv:~/projects/legacy-billing-api/.env
+```
+
+`tripwire test` runs a harmless simulated worm: a child Python process that
+reads the watched decoys and prints only counts (no network, no writes),
+then checks that exactly one alert fired per decoy. How detection works on
+each OS, its limits, false alarms and canary tokens:
+[docs/tripwire.md](docs/tripwire.md).
+
 ## Troubleshooting
 
 ### `uv run` fails after `honeyjar harden`
@@ -584,7 +690,7 @@ must ignore a user-level cutoff, use `exclude-newer = false`.
 2. **Scan:** detectors for each credential location, redacted findings. *(done)*
 3. **Report:** scoring, snapshots, before/after, HTML and Markdown output. *(done)*
 4. **Harden:** permissions, package-manager settings and shell history with dry run, encrypted backups and undo; the vault, `exec`, and migrations of plaintext tokens into the OS keychain. *(done)*
-5. **Tripwire:** decoy credentials with local read alerts.
+5. **Tripwire:** decoy credentials with local read alerts: inotify on Linux, access-time checks on macOS, bring-your-own canary tokens. *(done)*
 
 ## Development
 

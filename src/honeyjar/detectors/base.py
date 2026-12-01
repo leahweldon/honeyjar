@@ -2,8 +2,8 @@
 
 All file access goes through :meth:`Detector.scan`, which enforces the read
 rules: stay inside the scanned home (or configured roots), never follow a
-symlink out of it, skip oversized files, and never put file content into an
-error message.
+symlink out of it, skip oversized files, never open a tripwire decoy, and
+never put file content into an error message.
 """
 
 from __future__ import annotations
@@ -22,6 +22,9 @@ from honeyjar.discovery import DiscoveryLimits
 from honeyjar.heuristics import EnvReference, SecretMatch, classify_value
 from honeyjar.keys import load_or_create_key
 from honeyjar.models import Finding, Issue, Note, Risk, home_label
+from honeyjar.redact import fingerprint
+from honeyjar.tripwire.registry import NO_DECOYS, DecoyIndex, decoy_index
+from honeyjar.tripwire.tokens import is_decoy_value
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
 _GLOB_CHARS = frozenset("*?[")
@@ -37,6 +40,8 @@ class ScanContext:
     label: str = "~"
     #: Per-machine fingerprint key (see honeyjar.keys).
     key: bytes | None = None
+    #: Tripwire decoys: whole files are never opened, embedded values never reported.
+    decoys: DecoyIndex = NO_DECOYS
 
     @classmethod
     def create(
@@ -66,12 +71,26 @@ class ScanContext:
             real_home=real,
             label=home_label(typed_home, home, real),
             key=key,
+            decoys=decoy_index(home),
         )
 
     def allowed(self, path: Path) -> bool:
         """True if ``path``, after resolving symlinks, is inside home or a scan root."""
         target = path.resolve()
         return any(target.is_relative_to(base) for base in (self.home, *self.roots))
+
+    def is_decoy_file(self, path: Path) -> bool:
+        """True for a planted decoy file. Uses only the path, never the file's content."""
+        return Path(os.path.realpath(path)) in self.decoys.paths
+
+    def is_decoy_value(self, value: str) -> bool:
+        """True for a tripwire decoy value (keyed tag or registry fingerprint)."""
+        if self.key is None:
+            return False
+        value = value.strip()
+        return is_decoy_value(value, self.key) or (
+            fingerprint(value, self.key) in self.decoys.fingerprints
+        )
 
     def expand_user(self, raw: str) -> Path | None:
         """Expand ``~`` against the scanned home (never the real one).
@@ -103,6 +122,8 @@ class SourceFile:
     path: Path
     text: str
     key: bytes | None = None
+    #: Fingerprints of tripwire decoy values, which are not reported.
+    skip: frozenset[str] = frozenset()
     findings: list[Finding] = field(default_factory=list)
     notes: list[Note] = field(default_factory=list)
 
@@ -130,20 +151,22 @@ class SourceFile:
         line: int | None = None,
         locate: str | None = None,
     ) -> None:
+        if self.key is not None and is_decoy_value(secret, self.key):
+            return
         if line is None:
             line = self.line_of(locate if locate is not None else secret)
-        self.findings.append(
-            Finding.create(
-                secret,
-                source=self.source,
-                credential_type=credential_type,
-                path=self.path,
-                line=line,
-                risk=risk,
-                reason=reason,
-                key=self.key,
-            )
+        finding = Finding.create(
+            secret,
+            source=self.source,
+            credential_type=credential_type,
+            path=self.path,
+            line=line,
+            risk=risk,
+            reason=reason,
+            key=self.key,
         )
+        if finding.fingerprint not in self.skip:
+            self.findings.append(finding)
 
     def note(self, message: str, *, line: int | None = None) -> None:
         self.notes.append(Note(self.source, self.path, line, message))
@@ -204,7 +227,7 @@ class Detector(ABC):
                 )
                 continue
             resolved = path.resolve()
-            if resolved in seen or not resolved.is_file():
+            if resolved in seen or ctx.is_decoy_file(resolved) or not resolved.is_file():
                 continue
             seen.add(resolved)
             self._scan_file(path, ctx, report)
@@ -223,7 +246,8 @@ class Detector(ABC):
             )
             return
         report.files += 1
-        src = SourceFile(self.name, path, data.decode("utf-8", errors="replace"), key=ctx.key)
+        src = SourceFile(self.name, path, data.decode("utf-8", errors="replace"), key=ctx.key,
+                         skip=ctx.decoys.fingerprints)  # fmt: skip
         try:
             self.parse(src, ctx)
         except Exception as exc:
