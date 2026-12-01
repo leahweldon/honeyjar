@@ -31,8 +31,9 @@ from honeyjar.models import PathView, Risk, ScanResult, home_label
 from honeyjar.output import render_json, render_table
 from honeyjar.report import LOCATIONS_WARNING, build_report, render_markdown, render_terminal
 from honeyjar.scanner import run_scan, source_titles
+from honeyjar.tripwire import alerts as tripwire_alerts
 from honeyjar.tripwire import core as tripwire_core
-from honeyjar.tripwire.alerts import AlertLog, notify
+from honeyjar.tripwire.alerts import ALERT_LOG, AlertLog, notify
 from honeyjar.tripwire.core import plant, remove, to_actions
 from honeyjar.tripwire.decoys import KINDS, plan_decoys, read_canary
 from honeyjar.tripwire.registry import Registry, RegistryError
@@ -390,6 +391,15 @@ def _registry(home: Path) -> Registry:
         raise _fail(str(exc)) from None
 
 
+def _warn_without_notifier(ctx: ScanContext) -> bool:
+    """Print one warning line if desktop notifications cannot be shown. True if so."""
+    if tripwire_alerts.notifier_available():
+        return False
+    log = PathView(ctx.home, ctx.real_home).show(ctx.home / ALERT_LOG)
+    err_console.print(Text(f"Warning: {tripwire_alerts.no_notifier_warning(log)}", style="yellow"))
+    return True
+
+
 def _detection_line(home: Path, platform: str | None = None) -> str:
     if (platform or sys.platform) == "linux":
         return ("Detection: run `honeyjar tripwire watch` (inotify, live), or "
@@ -535,6 +545,7 @@ def tripwire_status(home: HomeOption = None) -> None:
     """Show planted decoys and recent alerts."""
     ctx = _context(home, None, DEFAULT_MAX_DEPTH)
     registry = _registry(ctx.home)
+    _warn_without_notifier(ctx)
     render_tripwire_status(registry.decoys, AlertLog(ctx.home).read(), ctx.home,
                            PathView(ctx.home, ctx.real_home), console,
                            _detection_line(ctx.home))  # fmt: skip
@@ -580,6 +591,8 @@ def tripwire_watch(
     if source is None:
         raise _fail("live watching needs Linux inotify; on macOS run `honeyjar tripwire "
                     "check` regularly instead (see docs/tripwire.md)")  # fmt: skip
+    if not no_notify:
+        _warn_without_notifier(ctx)  # every alert is printed below either way
     console.print("Watching decoys. Stop with Ctrl-C.")
     try:
         tripwire_core.watch(
@@ -603,6 +616,7 @@ def tripwire_test(home: HomeOption = None, no_notify: NotifyOption = False) -> N
     """
     ctx = _context(home, None, DEFAULT_MAX_DEPTH)
     _registry(ctx.home)
+    silent = not no_notify and _warn_without_notifier(ctx)
     source = tripwire_core.inotify_or_none()
     try:
         report = tripwire_core.run_test(ctx.home, source=source,
@@ -614,6 +628,9 @@ def tripwire_test(home: HomeOption = None, no_notify: NotifyOption = False) -> N
             source.close()
     console.print(f"Detection: {BACKENDS.get(report.backend, report.backend)}")
     console.print(report.worm_output)
+    if silent:  # no desktop notification was shown, so show the alerts here
+        for alert in report.alerts:
+            console.print(Text(f"  {alert_line(alert)}", style="dim"))
     for decoy_id, count in report.counts.items():
         mark = "[green]alert[/green]" if count == 1 else f"[red]{count} alerts[/red]"
         console.print(f"  {mark}  {escape(decoy_id)}")

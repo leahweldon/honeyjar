@@ -78,16 +78,34 @@ def run_notifier(argv: list[str]) -> None:
         )  # fmt: skip
 
 
+OSASCRIPT = "/usr/bin/osascript"
+
+
 def notify_send() -> str | None:
     """Path of notify-send, if installed. Tests replace this."""
     return shutil.which("notify-send")
+
+
+def notifier_available(platform: str | None = None) -> bool:
+    """Whether :func:`notify` can show anything here: osascript on macOS, notify-send on Linux."""
+    if (platform or sys.platform) == "darwin":
+        return Path(OSASCRIPT).is_file()
+    return notify_send() is not None
+
+
+def no_notifier_warning(log: str) -> str:
+    """One line for terminals where notify() is a no-op. ``log`` is the log path as shown."""
+    return (
+        "desktop notifications unavailable: install libnotify-bin / notify-send; "
+        f"alerts are still written to {log}"
+    )
 
 
 def notify(title: str, message: str, platform: str | None = None) -> None:
     """Desktop notification: osascript on macOS, notify-send on Linux; no-op if missing."""
     if (platform or sys.platform) == "darwin":
         # The text goes in as arguments, so quotes in it cannot change the script.
-        run_notifier(["/usr/bin/osascript", "-e", "on run argv",
+        run_notifier([OSASCRIPT, "-e", "on run argv",
                       "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
                       "-e", "end run", title, message])  # fmt: skip
     elif sendr := notify_send():

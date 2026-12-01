@@ -482,6 +482,110 @@ def test_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(sent) == 2
 
 
+# --- no desktop notifier ---
+
+NO_NOTIFIER = (
+    "Warning: desktop notifications unavailable: install libnotify-bin / notify-send; "
+    "alerts are still written to ~/.honeyjar/tripwire/alerts.log"
+)
+
+
+def test_notifier_available(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(alerts, "notify_send", lambda: None)
+    assert not alerts.notifier_available("linux")
+    monkeypatch.setattr(alerts, "notify_send", lambda: "/usr/bin/notify-send")
+    assert alerts.notifier_available("linux")
+    osascript = tmp_path / "osascript"
+    monkeypatch.setattr(alerts, "OSASCRIPT", str(osascript))
+    assert not alerts.notifier_available("darwin")
+    osascript.write_text("")
+    assert alerts.notifier_available("darwin")
+
+
+@pytest.fixture
+def no_notifier(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Linux without notify-send."""
+    monkeypatch.setattr(alerts, "notifier_available", lambda _platform=None: False)
+
+
+class _OneBatch(FakeSource):
+    """Hands out its events once, then stops the watch the way Ctrl-C does."""
+
+    def read(self, timeout: float) -> list[AccessEvent]:
+        if not self.queue:
+            raise KeyboardInterrupt
+        return super().read(timeout)
+
+
+def _watch_cli(home: Path, monkeypatch: pytest.MonkeyPatch, *args: str) -> str:
+    _plant(home, "--only", "token-file")
+    token = _registry(home).decoys[0].id
+    source = _OneBatch([_event(token, process=ProcessInfo(4242, "node"))])
+    monkeypatch.setattr(core, "inotify_or_none", lambda: source)
+    result = _cli("tripwire", "watch", "--home", str(home), *args)
+    assert result.exit_code == 0, result.output
+    return _plain(result)
+
+
+@pytest.mark.usefixtures("no_notifier")
+def test_watch_without_notifier_warns_and_prints_alerts(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lines = _watch_cli(home, monkeypatch).splitlines()
+    assert NO_NOTIFIER in lines
+    assert lines.index(NO_NOTIFIER) < lines.index("Watching decoys. Stop with Ctrl-C.")
+    [alert] = [line for line in lines if "release-bot/token opened" in line]
+    assert "node pid 4242" in alert
+    assert lines[-1] == "Stopped."
+    assert len(AlertLog(home).read()) == 1
+
+
+def test_watch_with_notifier_or_no_notify_has_no_warning(
+    home: Path, monkeypatch: pytest.MonkeyPatch, notifications: list[list[str]]
+) -> None:
+    text = _watch_cli(home, monkeypatch)
+    assert "notifications unavailable" not in text
+    assert "release-bot/token opened" in text
+    assert len(notifications) == 1
+    monkeypatch.setattr(alerts, "notifier_available", lambda _platform=None: False)
+    _cli("tripwire", "remove", "--home", str(home), "--apply")
+    assert "notifications unavailable" not in _watch_cli(home, monkeypatch, "--no-notify")
+
+
+def test_status_warns_only_without_notifier(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert "notifications unavailable" not in _plain(
+        _cli("tripwire", "status", "--home", str(home))
+    )
+    monkeypatch.setattr(alerts, "notifier_available", lambda _platform=None: False)
+    lines = _plain(_cli("tripwire", "status", "--home", str(home))).splitlines()
+    assert lines[0] == NO_NOTIFIER
+
+
+@pytest.mark.usefixtures("no_notifier")
+def test_tripwire_test_without_notifier_prints_each_alert(home: Path, tmp_path: Path) -> None:
+    if sys.platform != "linux" and not _atime_works(tmp_path):
+        pytest.skip("no detection backend on this file system")
+    _plant(home, "--only", "token-file,dotenv")
+    result = _cli("tripwire", "test", "--home", str(home))
+    assert result.exit_code == 0, result.output
+    lines = _plain(result).splitlines()
+    assert NO_NOTIFIER in lines
+    printed = [line for line in lines if line.endswith("[test]")]
+    assert len(printed) == 2
+    assert any("release-bot/token" in line for line in printed)
+    assert any("legacy-billing-api/.env" in line for line in printed)
+
+
+def test_tripwire_test_with_notifier_prints_no_alert_lines(home: Path, tmp_path: Path) -> None:
+    if sys.platform != "linux" and not _atime_works(tmp_path):
+        pytest.skip("no detection backend on this file system")
+    _plant(home, "--only", "token-file")
+    text = _plain(_cli("tripwire", "test", "--home", str(home)))
+    assert "notifications unavailable" not in text
+    assert "[test]" not in text
+    assert "Test passed" in text
+
+
 # --- access-time checks ---
 
 

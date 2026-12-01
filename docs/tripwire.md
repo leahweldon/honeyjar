@@ -200,6 +200,10 @@ what happened (opened, read, deleted, moved), the detection backend, and
 the process name, PID and executable when known. Nothing from a decoy's
 content is logged. A desktop notification goes out at the same time:
 `osascript` on macOS, `notify-send` on Linux. `--no-notify` turns it off.
+On Linux without `notify-send` (Debian and Ubuntu package it as
+`libnotify-bin`), `tripwire watch`, `tripwire test` and `tripwire status`
+start with a one-line warning saying so, and every alert is printed to the
+terminal as well as written to the log.
 
 `honeyjar tripwire status` lists the decoys (from file metadata only, so it
 never opens them) and the 10 most recent alerts.
