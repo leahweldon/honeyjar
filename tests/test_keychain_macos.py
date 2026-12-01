@@ -5,11 +5,16 @@ delete it afterwards; the login keychain is never used. Run them with::
 
     HONEYJAR_KEYCHAIN_TESTS=1 uv run pytest tests/test_keychain_macos.py --no-cov
 
-CI runs them on macos-latest.
+CI runs them on macos-latest, where no one can answer a keychain dialog. So
+every `security` call, the tests' own and honeyjar's, has a hard timeout, and
+a call that times out fails the test at once with a message saying a dialog
+is probably waiting. The temporary keychain never locks itself, because a
+locked keychain asks for its password in a dialog.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
@@ -18,6 +23,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 from typer.testing import CliRunner
@@ -35,17 +41,66 @@ pytestmark = [
 ]
 
 NOT_FOUND = 44
+#: Seconds any single `security` call may take before the test fails.
+CALL_TIMEOUT = 10
+
+
+def _dialog_failure(command: str) -> NoReturn:
+    # Only the subcommand is named: arguments and stdin can hold keychain passwords.
+    pytest.fail(
+        f"`security {command}` did not finish within {CALL_TIMEOUT}s: a keychain dialog is "
+        "probably waiting for an answer, and CI has no one to give it",
+        pytrace=False,
+    )
 
 
 def _security(argv: list[str], stdin: str | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 - fixed argv
-        [keychain.SECURITY, *argv],
-        input=stdin,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
+    try:
+        return subprocess.run(  # noqa: S603 - fixed argv
+            [keychain.SECURITY, *argv],
+            input=stdin,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=CALL_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        _dialog_failure(argv[0])
+
+
+class Timeouts:
+    """Lets one block expect a dialog; any other timed-out call fails the test."""
+
+    def __init__(self) -> None:
+        self.dialog_expected = False
+
+    @contextlib.contextmanager
+    def expect_dialog(self) -> Iterator[None]:
+        self.dialog_expected = True
+        try:
+            yield
+        finally:
+            self.dialog_expected = False
+
+
+@pytest.fixture(autouse=True)
+def hard_timeout(monkeypatch: pytest.MonkeyPatch) -> Timeouts:
+    """Cap honeyjar's own `security` calls too, and fail fast when one times out."""
+    real_run = keychain._run
+    timeouts = Timeouts()
+
+    def run(argv: list[str], stdin: str | None) -> subprocess.CompletedProcess[str]:
+        result = real_run(argv, stdin)
+        if result.returncode == keychain.TIMED_OUT and not timeouts.dialog_expected:
+            command = argv[1] if len(argv) > 1 else argv[0]
+            if command == "-i" and stdin:
+                command = f"-i ({stdin.split()[0]})"
+            _dialog_failure(command)
+        return result
+
+    monkeypatch.setattr(keychain, "_TIMEOUT", CALL_TIMEOUT)
+    monkeypatch.setattr(keychain, "_run", run)
+    return timeouts
 
 
 def _search_list() -> list[str]:
@@ -70,6 +125,9 @@ def temp_keychain(tmp_path: Path) -> Iterator[Path]:
     _restore_search_list(before)
     unlocked = _security(["-i"], f"unlock-keychain -p {password} {path}\n")
     assert unlocked.returncode == 0
+    # No settings flags: never lock on a timer or on sleep, so it never asks for its password.
+    settings = _security(["set-keychain-settings", str(path)])
+    assert settings.returncode == 0, "could not turn off auto-lock for the temporary keychain"
     try:
         yield path
     finally:
@@ -131,16 +189,14 @@ def test_harden_apply_and_undo_with_real_keychain(
     os.environ.get("CI") != "true",
     reason="CI only: on a desktop session the protected read opens a confirmation dialog",
 )
-def test_protected_items_are_not_read_silently(
-    temp_keychain: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_protected_items_are_not_read_silently(temp_keychain: Path, hard_timeout: Timeouts) -> None:
     """With ``-T ""`` no application is trusted, so `security -w` cannot read silently.
 
     CI has no one to answer the dialog: the read either fails at once (user
     interaction not allowed) or waits until the timeout. Both count as "not
-    silent"; what matters is that the value is never returned.
+    silent"; what matters is that the value is never returned. The read is capped
+    at CALL_TIMEOUT like every other call.
     """
-    monkeypatch.setattr(keychain, "_TIMEOUT", 10)
     account = f"test-{secrets.token_hex(4)}"
     secret = secrets.token_bytes(16)
 
@@ -150,7 +206,10 @@ def test_protected_items_are_not_read_silently(
 
     protected = MacKeychain(temp_keychain, service="honeyjar-test-protected")
     protected.put(account, secret)
-    with pytest.raises(KeychainError, match=r"timed out|could not read"):
+    with (
+        hard_timeout.expect_dialog(),
+        pytest.raises(KeychainError, match=r"timed out|could not read"),
+    ):
         protected.get(account)
     # The item exists; only reading its value needs confirmation.
     found = _security(["find-generic-password", "-s", "honeyjar-test-protected", "-a", account,
