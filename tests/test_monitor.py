@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import plistlib
 import re
 import stat
 import subprocess
@@ -21,9 +22,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.text import Text
+from typer.testing import CliRunner, Result
 
-from honeyjar.tripwire import benign, esfilter, eslog
-from honeyjar.tripwire.alerts import AccessEvent, Alert, ProcessInfo
+from honeyjar import cli, versions
+from honeyjar.cli import app
+from honeyjar.tripwire import benign, core, esfilter, eslog, monitor
+from honeyjar.tripwire.alerts import AccessEvent, Alert, AlertLog, ProcessInfo
+from honeyjar.tripwire.registry import Registry
 from honeyjar.tripwire.ui import alert_line
 from tests.conftest import FIXTURES_DIR
 
@@ -350,6 +356,23 @@ def test_filter_main_needs_root(
     assert "must run as root" in capsys.readouterr().err
 
 
+def test_filter_main_as_root_refuses_folders_root_does_not_own(
+    root_side: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    if os.getuid() == 0:
+        pytest.skip("files made by root are trusted")
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    paths, out = root_side
+    fifo = out.parent / "eslogger.fifo"
+    args = ["--paths", str(paths), "--fifo", str(fifo), "--out", str(out), "--uid", "501",
+            "--gid", "20", "--label", "honeyjar.tripwire.eslogger"]  # fmt: skip
+    assert esfilter.main(args) == 1
+    assert "must be owned by uid 0" in capsys.readouterr().err
+    assert stat.S_ISFIFO(fifo.lstat().st_mode)
+    assert not (out / esfilter.EVENTS).exists()
+
+
 #: What the filter may import: it runs under Apple's Python 3.9 with no site-packages.
 FILTER_IMPORTS = {
     "__future__", "argparse", "collections.abc", "contextlib", "datetime", "hashlib", "json",
@@ -441,7 +464,8 @@ def test_process_info_is_lenient() -> None:
     assert eslog.parse_line(b"\xff") is None
 
 
-REAL_PARENT_EXE = eslog.parent_exe  # conftest blocks the module attribute in every test
+REAL_PARENT_EXE = eslog.parent_exe  # conftest blocks the module attributes in every test
+REAL_LAUNCHCTL_PRINT = monitor.launchctl_print
 
 
 def test_parent_exe_runs_ps(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -498,3 +522,372 @@ def test_source_read_waits_for_lines(tmp_path: Path) -> None:
     assert source.read(timeout=0.05) == []
     assert slept
     source.close()
+
+
+# --- launchd files, install, uninstall, status, run ---
+
+runner = CliRunner()
+
+
+def _cli(*args: str, answers: str = "") -> Result:
+    return runner.invoke(app, list(args), input=answers, env={"COLUMNS": "200"})
+
+
+def _plain(result: Result) -> str:
+    return Text.from_ansi(result.output).plain
+
+
+@pytest.fixture
+def layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> monitor.Layout:
+    """A temporary root side, on a Mac with the Command Line Tools."""
+    found = monitor.Layout(
+        root=tmp_path / "AppSupport/honeyjar",
+        daemons=tmp_path / "LaunchDaemons",
+        logs=tmp_path / "Logs/honeyjar",
+    )
+    monkeypatch.setattr(monitor, "LAYOUT", found)
+    monkeypatch.setattr(monitor, "is_macos", lambda: True)
+    monkeypatch.setattr(versions, "developer_dir", lambda: Path("/Library/Developer/CLT"))
+    return found
+
+
+@pytest.fixture
+def planted(fake_home: Path) -> Path:
+    result = _cli("tripwire", "plant", "--home", str(fake_home), "--apply", "--only",
+                  "token-file,dotenv", answers="a\n")  # fmt: skip
+    assert result.exit_code == 0, result.output
+    assert {d.path for d in Registry.load(fake_home).active()} == {TOKEN, DOTENV}
+    return fake_home
+
+
+def _load(data: bytes) -> dict[str, Any]:
+    loaded: dict[str, Any] = plistlib.loads(data)
+    return loaded
+
+
+def test_launchd_plists(layout: monitor.Layout, tmp_path: Path) -> None:
+    eslogger = _load(monitor.eslogger_plist(layout))
+    assert eslogger["Label"] == "honeyjar.tripwire.eslogger"
+    assert eslogger["ProgramArguments"] == [
+        "/usr/bin/eslogger", "open", "clone", "copyfile", "link", "rename", "unlink",
+    ]  # fmt: skip
+    assert eslogger["StandardOutPath"] == str(layout.fifo)
+    assert eslogger["StandardErrorPath"] == str(layout.eslogger_log)
+    assert eslogger["KeepAlive"] is True
+    assert "UserName" not in eslogger  # a daemon: root
+    filt = _load(monitor.filter_plist(layout, 501, 20))
+    args = filt["ProgramArguments"]
+    assert args[:5] == ["/usr/bin/python3", "-I", "-S", "-B", str(layout.script)]
+    assert args[args.index("--uid") + 1] == "501"
+    assert args[args.index("--out") + 1] == str(layout.events)
+    assert args[args.index("--label") + 1] == eslogger["Label"]
+    assert filt["Umask"] == 0o077
+    # the root side runs only Apple's binaries and a root-owned script, nothing in a home
+    assert not any(str(tmp_path / "home") in a for a in [*args, *eslogger["ProgramArguments"]])
+    agent = _load(monitor.agent_plist("/opt/bin/honeyjar", tmp_path, None))
+    assert agent["ProgramArguments"] == ["/opt/bin/honeyjar", "tripwire", "monitor", "run"]
+    assert agent["Label"] == "honeyjar.tripwire.monitor"
+    other = _load(monitor.agent_plist("/opt/bin/honeyjar", tmp_path, tmp_path))
+    assert other["ProgramArguments"][-2:] == ["--home", str(tmp_path)]
+
+
+def test_shell_path_hides_the_real_home(tmp_path: Path) -> None:
+    assert monitor.shell_path(tmp_path / "a b/c", tmp_path) == "\"$HOME\"/'a b/c'"
+    assert monitor.shell_path(Path("/Library/x y"), tmp_path) == "'/Library/x y'"
+
+
+def test_install_dry_run_writes_nothing(planted: Path, layout: monitor.Layout) -> None:
+    result = _cli("tripwire", "monitor", "install", "--home", str(planted))
+    assert result.exit_code == 0, result.output
+    text = _plain(result)
+    assert "honeyjar never runs sudo or launchctl" in text
+    assert "sudo /usr/bin/install -d -o root -g wheel -m 755" in text
+    assert f"sudo /bin/launchctl bootstrap system {layout.plist('honeyjar.tripwire.eslogger')}" in (
+        text
+    )
+    assert 'launchctl bootstrap gui/"$(id -u)"' in text
+    assert "Full Disk Access" in text
+    assert "Watching 2 decoy file(s)." in text
+    assert "Dry run: nothing was written." in text
+    assert not (planted / monitor.STAGING).exists()
+    assert not monitor.agent_path(planted).exists()
+    assert not layout.root.exists()
+
+
+def test_install_apply_writes_only_your_files(planted: Path, layout: monitor.Layout) -> None:
+    result = _cli("tripwire", "monitor", "install", "--home", str(planted), "--apply")
+    assert result.exit_code == 0, result.output
+    stage = planted / monitor.STAGING
+    script = stage / "esfilter.py"
+    assert script.read_bytes() == Path(esfilter.__file__).read_bytes()
+    assert hashlib.sha256(script.read_bytes()).hexdigest()[:16] in _plain(result)
+    listed = json.loads((stage / "decoy-paths.json").read_text())["paths"]
+    assert listed == sorted(os.path.realpath(planted / rel) for rel in (DOTENV, TOKEN))
+    decoy_text = (planted / TOKEN).read_text()
+    assert decoy_text.strip() not in (stage / "decoy-paths.json").read_text()
+    for name in ("esfilter.py", "decoy-paths.json", "honeyjar.tripwire.esfilter.plist",
+                 "honeyjar.tripwire.eslogger.plist"):  # fmt: skip
+        assert (stage / name).stat().st_mode & 0o777 == 0o600
+    agent = monitor.agent_path(planted)
+    assert agent.stat().st_mode & 0o777 == 0o644
+    assert _load(agent.read_bytes())["ProgramArguments"][-2:] == ["--home", str(planted)]
+    assert not layout.root.exists()  # the root side is left to the printed steps
+    again = _cli("tripwire", "monitor", "install", "--home", str(planted), "--apply")
+    assert again.exit_code == 0, again.output
+    assert "Wrote 5 files." in _plain(again)
+
+
+@pytest.mark.usefixtures("layout")
+def test_install_refuses_a_symlinked_agent(planted: Path) -> None:
+    agent = monitor.agent_path(planted)
+    agent.parent.mkdir(parents=True)
+    agent.symlink_to(planted / "elsewhere.plist")
+    result = _cli("tripwire", "monitor", "install", "--home", str(planted), "--apply")
+    assert result.exit_code == 2
+    assert "symlink" in result.output
+
+
+@pytest.mark.usefixtures("layout")
+def test_install_without_decoys_warns(fake_home: Path) -> None:
+    result = _cli("tripwire", "monitor", "install", "--home", str(fake_home))
+    assert result.exit_code == 0
+    assert "no watched decoys yet" in result.output
+
+
+def test_monitor_needs_macos_and_command_line_tools(
+    fake_home: Path, layout: monitor.Layout, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(versions, "developer_dir", lambda: None)
+    result = _cli("tripwire", "monitor", "install", "--home", str(fake_home))
+    assert result.exit_code == 2
+    assert "xcode-select --install" in result.output
+    monkeypatch.setattr(monitor, "is_macos", lambda: False)
+    for command in ("install", "uninstall", "status", "run"):
+        result = _cli("tripwire", "monitor", command, "--home", str(fake_home))
+        assert result.exit_code == 2
+        assert "macOS only" in result.output
+    assert not layout.root.exists()
+
+
+def test_uninstall(planted: Path, layout: monitor.Layout) -> None:
+    _cli("tripwire", "monitor", "install", "--home", str(planted), "--apply")
+    dry = _plain(_cli("tripwire", "monitor", "uninstall", "--home", str(planted)))
+    assert 'launchctl bootout gui/"$(id -u)"/honeyjar.tripwire.monitor' in dry
+    assert "sudo /bin/launchctl bootout system/honeyjar.tripwire.eslogger" in dry
+    assert f"sudo /bin/rm -rf {layout.root} {layout.logs}" in dry
+    assert "Dry run: nothing was removed." in dry
+    assert monitor.agent_path(planted).exists()
+    applied = _cli("tripwire", "monitor", "uninstall", "--home", str(planted), "--apply")
+    assert applied.exit_code == 0, applied.output
+    assert "Removed 2 item(s)." in _plain(applied)
+    assert not monitor.agent_path(planted).exists()
+    assert not (planted / monitor.STAGING).exists()
+    assert (planted / TOKEN).exists()  # decoys stay until `tripwire remove`
+    assert "  none" in _plain(_cli("tripwire", "monitor", "uninstall", "--home", str(planted)))
+
+
+LAUNCHCTL_RUNNING = "system/x = {\n\tstate = running\n\tpid = 547\n\t\tstate = active\n}\n"
+
+
+def test_parse_launchctl() -> None:
+    assert monitor.parse_launchctl(LAUNCHCTL_RUNNING) == {"state": "running", "pid": "547"}
+
+
+def _install_root_side(home: Path, layout: monitor.Layout) -> None:
+    """What the printed root steps leave behind (owned by us in tests)."""
+    layout.events.mkdir(parents=True)
+    layout.logs.mkdir(parents=True)
+    layout.daemons.mkdir(parents=True)
+    layout.script.write_bytes(monitor.filter_script())
+    layout.plist(monitor.ESLOGGER_LABEL).write_bytes(monitor.eslogger_plist(layout))
+    layout.plist(monitor.FILTER_LABEL).write_bytes(
+        monitor.filter_plist(layout, os.getuid(), os.getgid())
+    )
+    layout.paths.write_bytes(monitor.path_list(monitor.watched_files(home)))
+
+
+def _heartbeat(home: Path, layout: monitor.Layout, **changes: Any) -> None:
+    data = {
+        "started": "2026-12-08T09:00:00Z", "updated": "2026-12-08T10:00:00Z", "lines": 5000,
+        "matched": 0, "problem": None, "paths": 2,
+        "paths_sha256": hashlib.sha256(monitor.path_list(monitor.watched_files(home))).hexdigest(),
+    }  # fmt: skip
+    data.update(changes)
+    (layout.events / esfilter.STATUS).write_text(json.dumps(data))
+
+
+NOW = datetime(2026, 12, 8, 10, 0, 30, tzinfo=UTC)
+
+
+def _status(
+    home: Path, layout: monitor.Layout, jobs: dict[str, dict[str, str] | None] | None = None
+) -> dict[str, monitor.Check]:
+    running = {"state": "running", "pid": "10"}
+    jobs = jobs or {}
+    checks = monitor.check_status(
+        home, layout, os.getuid(), os.getgid(), now=NOW, owner=os.getuid(),
+        launchctl=lambda target: jobs.get(target.rsplit("/", 1)[-1], running),
+    )  # fmt: skip
+    return {c.name: c for c in checks}
+
+
+def test_status_all_good(planted: Path, layout: monitor.Layout) -> None:
+    _install_root_side(planted, layout)
+    _heartbeat(planted, layout)
+    checks = _status(planted, layout)
+    assert {name: c.ok for name, c in checks.items()} == dict.fromkeys(checks, True)
+    assert checks["decoy list"].detail == "2 watched decoy(s), up to date"
+    assert checks["Full Disk Access for /usr/bin/eslogger"].detail == "granted: events are arriving"
+
+
+def test_status_finds_missing_full_disk_access(planted: Path, layout: monitor.Layout) -> None:
+    _install_root_side(planted, layout)
+    _heartbeat(planted, layout, lines=0)
+    fda = "Full Disk Access for /usr/bin/eslogger"
+    assert _status(planted, layout)[fda].ok is False  # running 1 h with no events
+    assert "probably missing" in _status(planted, layout)[fda].detail
+    layout.eslogger_log.write_text("ERROR: ES_NEW_CLIENT_RESULT_ERR_NOT_PERMITTED\n")
+    check = _status(planted, layout)[fda]
+    assert (check.ok, check.detail) == (False, "missing: Endpoint Security refused eslogger")
+    assert check.fix is not None
+    assert "kickstart -k system/honeyjar.tripwire.eslogger" in check.fix
+    layout.eslogger_log.write_text("eslogger: must be run as root\n")
+    assert _status(planted, layout)[fda].ok is None
+    layout.eslogger_log.write_text("")
+    _heartbeat(planted, layout, lines=0, started="2026-12-08T10:00:00Z")
+    assert _status(planted, layout)[fda].detail == "unknown"
+
+
+def test_status_problems(planted: Path, layout: monitor.Layout) -> None:
+    checks = _status(planted, layout, {"honeyjar.tripwire.eslogger": None})
+    assert checks["filter script"].detail == "missing"
+    assert checks["eslogger daemon"].detail == "not loaded"
+    assert checks["filter heartbeat"].ok is False
+    assert checks["decoy list"].ok is None
+    _install_root_side(planted, layout)
+    layout.script.write_text("# changed\n")
+    layout.plist(monitor.FILTER_LABEL).chmod(0o666)
+    stopped = {"state": "not running", "last exit code": "78: EX_CONFIG"}
+    _heartbeat(planted, layout, updated="2026-12-08T09:50:00Z")
+    checks = _status(planted, layout, {"honeyjar.tripwire.esfilter": stopped})
+    assert checks["filter script"].detail == "differs from what this honeyjar version installs"
+    assert "only root can change" in checks["filter daemon file"].detail
+    assert checks["filter daemon"].detail == "not running, last exit 78: EX_CONFIG"
+    assert checks["filter heartbeat"].detail == "last update 630 s ago"
+    _heartbeat(planted, layout, problem="path list: bad", paths_sha256="0" * 64)
+    checks = _status(planted, layout)
+    assert checks["filter heartbeat"].detail == "path list: bad"
+    assert checks["decoy list"].detail == "the filter's copy is out of date"
+    assert "step it prints" in (checks["decoy list"].fix or "")
+
+
+def test_status_without_decoys(fake_home: Path, layout: monitor.Layout) -> None:
+    checks = _status(fake_home, layout)
+    assert checks["decoy list"].detail == "no watched decoys planted"
+
+
+@pytest.mark.usefixtures("layout")
+def test_status_cli(planted: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(monitor, "launchctl_print", lambda _target: None)
+    result = _cli("tripwire", "monitor", "status", "--home", str(planted))
+    assert result.exit_code == 1
+    text = _plain(result)
+    assert "problem  eslogger daemon: not loaded" in text
+    assert "fix: sudo /bin/launchctl bootstrap system" in text
+    monkeypatch.setattr(monitor, "check_status",
+                        lambda *_a, **_k: [monitor.Check("x", True, "fine")])  # fmt: skip
+    good = _cli("tripwire", "monitor", "status", "--home", str(planted))
+    assert good.exit_code == 0
+    assert "ok       x: fine" in _plain(good)
+
+
+def test_launchctl_print_runs_launchctl(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        code = 0 if argv[-1] == "system/loaded" else 113
+        return subprocess.CompletedProcess(argv, code, stdout=LAUNCHCTL_RUNNING, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert REAL_LAUNCHCTL_PRINT("system/loaded") == {"state": "running", "pid": "547"}
+    assert REAL_LAUNCHCTL_PRINT("system/missing") is None
+    assert calls[0] == ["/bin/launchctl", "print", "system/loaded"]
+
+
+def test_open_source(fake_home: Path, layout: monitor.Layout) -> None:
+    assert monitor.open_source(fake_home, layout) is None
+    layout.events.mkdir(parents=True)
+    assert isinstance(monitor.open_source(fake_home, layout), eslog.EsloggerSource)
+
+
+def test_monitor_run_alerts_end_to_end(
+    planted: Path, layout: monitor.Layout, monkeypatch: pytest.MonkeyPatch,
+    notifications: list[list[str]],
+) -> None:  # fmt: skip
+    layout.events.mkdir(parents=True)
+    (layout.events / esfilter.EVENTS).write_text("\n".join(_fixture_lines(planted)) + "\n")
+
+    def stop(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    def source(home: Path, found: monitor.Layout) -> eslog.EsloggerSource:
+        tail = eslog.LogTail(found.events, home / monitor.READER_STATE, home)
+        return eslog.EsloggerSource(tail, parent=lambda pid: "/bin/zsh" if pid == 4100 else None,
+                                    sleep=stop)  # fmt: skip
+
+    monkeypatch.setattr(monitor, "open_source", source)
+    result = _cli("tripwire", "monitor", "run", "--home", str(planted))
+    assert result.exit_code == 0, result.output
+    text = _plain(result)
+    token = f"token-file:~/{TOKEN}"
+    expected = (
+        f"{token} opened (Endpoint Security), node pid 4242 (/opt/homebrew/bin/node), "
+        "signing ID unsigned, parent pid 4100 (/bin/zsh), responsible pid 300"
+    )
+    assert expected in text
+    assert text.rstrip().endswith("Stopped.")
+    logged = AlertLog(planted).read()
+    assert [a.event for a in logged] == [
+        "open", "open", "copied", "copied", "linked", "write", "moved", "missing", "open",
+    ]  # fmt: skip
+    [spotlight] = [a for a in logged if a.ignored]
+    assert spotlight.ignored == "benign reader com.apple.mdworker_shared (Spotlight)"
+    assert spotlight.process is not None
+    assert spotlight.process["platform_binary"] is True
+    assert len(notifications) == 8
+    assert all(a.backend == "endpoint-security" for a in logged)
+    # A restarted agent does not alert twice.
+    again = _cli("tripwire", "monitor", "run", "--home", str(planted))
+    assert again.exit_code == 0
+    assert len(AlertLog(planted).read()) == 9
+
+
+@pytest.mark.usefixtures("layout")
+def test_monitor_run_needs_the_root_side(fake_home: Path) -> None:
+    result = _cli("tripwire", "monitor", "run", "--home", str(fake_home))
+    assert result.exit_code == 2
+    assert "not installed" in result.output
+
+
+def test_watch_on_macos_points_to_monitor(fake_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(core, "inotify_or_none", lambda: None)
+    result = _cli("tripwire", "watch", "--home", str(fake_home))
+    assert result.exit_code == 2
+    assert "honeyjar tripwire monitor install" in _plain(result)
+
+
+def test_detection_line_on_macos(fake_home: Path, layout: monitor.Layout) -> None:
+    assert "install live monitoring" in cli._detection_line(fake_home, "darwin")
+    layout.events.mkdir(parents=True)
+    assert "live monitoring with Endpoint Security" in cli._detection_line(fake_home, "darwin")
+
+
+@pytest.mark.usefixtures("layout")
+def test_install_output_never_shows_the_real_home(sandbox_home: Path) -> None:
+    result = _cli("tripwire", "monitor", "install")
+    assert result.exit_code == 0, result.output
+    assert str(sandbox_home.resolve()) not in result.output
+    assert str(sandbox_home) not in result.output
+    assert '"$HOME"/.honeyjar/tripwire/monitor/esfilter.py' in _plain(result)
+    assert "~/Library/LaunchAgents/honeyjar.tripwire.monitor.plist" in _plain(result)

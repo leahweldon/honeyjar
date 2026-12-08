@@ -17,12 +17,12 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
-from honeyjar import __version__, keychain, snapshots
+from honeyjar import __version__, keychain, snapshots, versions
 from honeyjar.backup import Backups
 from honeyjar.detectors.base import ScanContext
 from honeyjar.diff import SnapshotDiff, compare
 from honeyjar.discovery import DEFAULT_MAX_DEPTH, DiscoveryLimits
-from honeyjar.files import atomic_create, write_private
+from honeyjar.files import atomic_create, atomic_write, ensure_private_dir, write_private
 from honeyjar.harden_cli import NO_KEYCHAIN as NO_KEYCHAIN_BACKUP
 from honeyjar.harden_cli import confirm, list_and_prune, run_harden, run_undo
 from honeyjar.html_report import render_html
@@ -33,6 +33,7 @@ from honeyjar.report import LOCATIONS_WARNING, build_report, render_markdown, re
 from honeyjar.scanner import run_scan, source_titles
 from honeyjar.tripwire import alerts as tripwire_alerts
 from honeyjar.tripwire import core as tripwire_core
+from honeyjar.tripwire import monitor
 from honeyjar.tripwire.alerts import ALERT_LOG, AlertLog, notify
 from honeyjar.tripwire.core import plant, remove, to_actions
 from honeyjar.tripwire.decoys import KINDS, plan_decoys, read_canary
@@ -412,8 +413,12 @@ def _detection_line(home: Path, platform: str | None = None) -> str:
             "checks cannot see reads."
         )
     )
+    if monitor.LAYOUT.events.is_dir():
+        return ("Detection: live monitoring with Endpoint Security (see `honeyjar tripwire monitor "
+                "status`), and `honeyjar tripwire check` for access times." + works)  # fmt: skip
     return ("Detection: run `honeyjar tripwire check` to report reads since the last "
-            "check (access times; see docs/tripwire.md for its limits)." + works)  # fmt: skip
+            "check (access times; see docs/tripwire.md for its limits), or install live "
+            "monitoring with `honeyjar tripwire monitor install`." + works)  # fmt: skip
 
 
 @tripwire_app.command("plant")
@@ -589,8 +594,16 @@ def tripwire_watch(
     _registry(ctx.home)
     source = tripwire_core.inotify_or_none()
     if source is None:
-        raise _fail("live watching needs Linux inotify; on macOS run `honeyjar tripwire "
-                    "check` regularly instead (see docs/tripwire.md)")  # fmt: skip
+        raise _fail("live watching needs Linux inotify; on macOS install live monitoring with "
+                    "`honeyjar tripwire monitor install`, or run `honeyjar tripwire check` "
+                    "regularly (see docs/tripwire.md)")  # fmt: skip
+    _live(ctx, source, no_notify=no_notify, include_benign=include_benign)
+
+
+def _live(
+    ctx: ScanContext, source: tripwire_core.Source, *, no_notify: bool, include_benign: bool
+) -> None:
+    """Alert on events from ``source`` until Ctrl-C (or launchd stops the agent)."""
     if not no_notify:
         _warn_without_notifier(ctx)  # every alert is printed below either way
     console.print("Watching decoys. Stop with Ctrl-C.")
@@ -666,6 +679,162 @@ def tripwire_service(
     console.print(f"Wrote {escape(display_path(None, target))}. Start it with:\n"
                   f"  systemctl --user daemon-reload\n"
                   f"  systemctl --user enable --now {SERVICE_NAME}")  # fmt: skip
+
+
+monitor_app = typer.Typer(
+    help=(
+        "Live alerts on macOS that name the reading process (Endpoint Security via eslogger). "
+        "honeyjar prints the root steps; you run them."
+    ),
+    no_args_is_help=True,
+)
+tripwire_app.add_typer(monitor_app, name="monitor")
+MonitorApply = Annotated[bool, typer.Option("--apply", help="Write or remove your own files.")]
+
+
+def _require_macos() -> None:
+    if not monitor.is_macos():
+        raise _fail("live monitoring with eslogger is macOS only; on Linux use "
+                    "`honeyjar tripwire watch` or `honeyjar tripwire service`")  # fmt: skip
+
+
+def _shown(path: Path, home: Path) -> str:
+    return PathView(home, Path.home().resolve()).show(path)
+
+
+def _print_steps(steps: list[monitor.Step]) -> None:
+    console.print(Text("Steps for you to run, in order (honeyjar never runs sudo or launchctl)",
+                       style="bold"))  # fmt: skip
+    for number, step in enumerate(steps, start=1):
+        console.print(f"{number:>3}  {step.what}", markup=False, highlight=False)
+        if step.command:
+            console.print(f"     {step.command}", markup=False, highlight=False)
+
+
+def _write_user_file(path: Path, data: bytes, home: Path, mode: int) -> None:
+    if path.parent.is_relative_to(home / ".honeyjar"):
+        ensure_private_dir(path.parent, home)
+    else:  # ~/Library/LaunchAgents
+        path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise _fail(f"{_shown(path, home)} is a symlink; refusing to write through it")
+    if path.exists():
+        atomic_write(path, data, mode=mode)
+    else:
+        atomic_create(path, data, mode=mode)
+
+
+@monitor_app.command("install")
+def monitor_install(home: HomeOption = None, apply: MonitorApply = False) -> None:
+    """Show what live monitoring needs (dry run), or write your own files with --apply.
+
+    Creates three launchd jobs: eslogger (root daemon), a filter that keeps
+    only decoy events (root daemon) and a notification agent (you). The root
+    steps are printed for you to run.
+    """
+    _require_macos()
+    if versions.developer_dir() is None:
+        raise _fail("the filter runs under Apple's /usr/bin/python3, which needs the Command "
+                    "Line Tools: run `xcode-select --install` first")  # fmt: skip
+    resolved = resolve_home(home)
+    _registry(resolved)
+    executable = shutil.which("honeyjar") or str(Path(sys.argv[0]).resolve())
+    plan = monitor.plan_install(
+        resolved, monitor.LAYOUT, os.getuid(), os.getgid(), executable,
+        resolved if home is not None else None, shell=monitor.shell_path,
+    )  # fmt: skip
+    watched = len(monitor.watched_files(resolved))
+    if not watched:
+        err_console.print("[yellow]Warning:[/yellow] no watched decoys yet, so the filter "
+                          "would keep nothing. Plant some first: "
+                          "`honeyjar tripwire plant --apply`.")  # fmt: skip
+    console.print(Text("Files honeyjar writes (as you)", style="bold"))
+    for path, digest in monitor.hashes(plan).items():
+        console.print(f"  {_shown(path, resolved)}  sha256 {digest[:16]}", markup=False,
+                      highlight=False)  # fmt: skip
+    console.print(Text("\nRoot files the steps create", style="bold"))
+    layout = monitor.LAYOUT
+    for path in (layout.plist(monitor.ESLOGGER_LABEL), layout.plist(monitor.FILTER_LABEL),
+                 layout.script, layout.paths, layout.fifo, layout.events, layout.logs):  # fmt: skip
+        console.print(f"  {path}", markup=False, highlight=False)
+    console.print()
+    _print_steps(plan.steps)
+    console.print(
+        f"\nAlready installed? After planting or removing decoys, run `honeyjar tripwire "
+        f"monitor install --apply` and step 3 only. Check with `honeyjar tripwire monitor "
+        f"status`. Watching {watched} decoy file(s)."
+    )
+    if not apply:
+        console.print("Dry run: nothing was written. Write your files with "
+                      "`honeyjar tripwire monitor install --apply`.")  # fmt: skip
+        return
+    for path, (data, mode) in plan.write.items():
+        _write_user_file(path, data, resolved, mode)
+    console.print(f"Wrote {len(plan.write)} files. Now run the steps above.")
+
+
+@monitor_app.command("uninstall")
+def monitor_uninstall(home: HomeOption = None, apply: MonitorApply = False) -> None:
+    """Show how to remove live monitoring (dry run), or remove your own files with --apply."""
+    _require_macos()
+    resolved = resolve_home(home)
+    plan = monitor.plan_uninstall(resolved, monitor.LAYOUT)
+    console.print(Text("Files honeyjar removes (yours)", style="bold"))
+    for path in plan.remove:
+        console.print(f"  {_shown(path, resolved)}", markup=False, highlight=False)
+    if not plan.remove:
+        console.print("  none")
+    console.print()
+    _print_steps(plan.steps)
+    if not apply:
+        console.print("Dry run: nothing was removed. Remove your files with "
+                      "`honeyjar tripwire monitor uninstall --apply`.")  # fmt: skip
+        return
+    for path in plan.remove:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    console.print(f"Removed {len(plan.remove)} item(s). Now run the steps above.")
+
+
+STATUS_MARK = {True: ("ok", "green"), False: ("problem", "red"), None: ("unknown", "yellow")}
+
+
+@monitor_app.command("status")
+def monitor_status(home: HomeOption = None) -> None:
+    """Daemons, agent, Full Disk Access and the decoy list. Exits 1 on a problem."""
+    _require_macos()
+    resolved = resolve_home(home)
+    _registry(resolved)
+    checks = monitor.check_status(resolved, monitor.LAYOUT, os.getuid(), os.getgid(),
+                                  shell=monitor.shell_path)  # fmt: skip
+    for check in checks:
+        word, style = STATUS_MARK[check.ok]
+        console.print(Text.assemble(f"  {word:<8} ", (check.name, "bold"), f": {check.detail}",
+                                    style=style if check.ok is False else ""))  # fmt: skip
+        if check.fix:
+            console.print(f"           fix: {check.fix}", markup=False, highlight=False)
+    raise typer.Exit(code=1 if any(c.ok is False for c in checks) else 0)
+
+
+@monitor_app.command("run")
+def monitor_run(
+    home: HomeOption = None,
+    no_notify: NotifyOption = False,
+    include_benign: Annotated[
+        bool,
+        typer.Option("--include-benign", help="Also alert on Spotlight, Time Machine and so on."),
+    ] = False,
+) -> None:
+    """Alert on decoy events kept by the root filter. The launchd agent runs this."""
+    _require_macos()
+    ctx = _context(home, None, DEFAULT_MAX_DEPTH)
+    _registry(ctx.home)
+    source = monitor.open_source(ctx.home, monitor.LAYOUT)
+    if source is None:
+        raise _fail("live monitoring is not installed: see `honeyjar tripwire monitor install`")
+    _live(ctx, source, no_notify=no_notify, include_benign=include_benign)
 
 
 class ReportFormat(StrEnum):

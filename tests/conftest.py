@@ -146,9 +146,10 @@ def notifications(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 
 @pytest.fixture(autouse=True)
 def no_launchctl_or_ps(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tests never ask ps about real processes; tests that need answers fake them."""
+    """Tests never ask launchd or ps about real processes; tests that need answers fake them."""
 
     def refuse(*args: object, **_kwargs: object) -> None:
         raise AssertionError(f"real launchctl or ps called in a test: {args}")
 
+    monkeypatch.setattr("honeyjar.tripwire.monitor.launchctl_print", refuse)
     monkeypatch.setattr("honeyjar.tripwire.eslog.parent_exe", refuse)
