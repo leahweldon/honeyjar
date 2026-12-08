@@ -187,6 +187,130 @@ Limits:
 - **Anything that changes the access time** looks like a read, including
   `touch`, backup restores and copy tools that preserve times.
 
+### macOS live monitoring: research notes on `eslogger`
+
+These notes record what Apple documents about `eslogger` and Endpoint
+Security (ES), checked on macOS 26.6 (build 25G83) with the macOS 26 SDK,
+December 2026. **Unverified** marks what no Apple source confirms.
+
+Sources:
+
+- [M] `eslogger(1)` man page: `man eslogger` on macOS 26.6
+  ([online copy](https://keith.github.io/xcode-man-pages/eslogger.1.html)).
+- [H] The Endpoint Security headers in the macOS 26 SDK
+  (`EndpointSecurity/ESMessage.h`, `ESClient.h`, `ESTypes.h`), the same text
+  as Apple's [Endpoint Security reference](https://developer.apple.com/documentation/endpointsecurity).
+- [F] Apple Developer Forums answers by Apple DTS engineers:
+  [690476](https://developer.apple.com/forums/thread/690476) (2021),
+  [756510](https://developer.apple.com/forums/thread/756510) (2024),
+  [804548](https://developer.apple.com/forums/thread/804548) (2025–2026).
+- [T] Third-party, not authoritative: Go structs modelling `eslogger` output in
+  [tstromberg/esl](https://pkg.go.dev/github.com/tstromberg/esl/pkg/eslogger) (2023).
+
+**What it is.** `/usr/bin/eslogger` is an ES client that Apple ships with
+macOS 13 and later. It subscribes to the events named on its command line and
+writes one JSON object per line to standard output [M]. It supports only
+*notify* events, never *auth* events, so it can report an open but never
+block one [M]. Apple says it "is NOT API in any sense": the output "may
+change from release to release without warning" [M].
+
+**Options.** `--format json` (the default and only format), `--list-events`,
+and `--oslog` with `--oslog-subsystem` / `--oslog-category` to write to the
+unified log instead of standard output [M]. There is no option to filter
+events by process or by path [M]. To avoid feedback loops it drops events from
+processes in its own process group [M].
+
+**Output format.** JSON Lines, "modelled after `es_message_t`", with field
+names, meaning and optionality following the C header [M]. Every line has a
+`schema_version` (of the JSON form) and `version` (of the ES message);
+schema stability across `schema_version` changes is not promised [M]. The
+fields honeyjar needs, from `es_message_t`, `es_process_t`, `es_file_t` and
+`es_event_open_t` [H], with their JSON names from [T]:
+
+| Field | Meaning |
+| --- | --- |
+| `time` | Time of the event (`struct timespec` in C). The JSON text format is **unverified**; [T] reads it as an RFC 3339 string. |
+| `event_type` | Number of the event type (`es_event_type_t`). |
+| `process.executable.path` | Executable of the process that acted. |
+| `process.audit_token.pid` | Its pid. There is no top-level `pid` [T]. |
+| `process.ppid`, `process.parent_audit_token.pid` | Parent pid. The header recommends `parent_audit_token` (message version 4 and later) over `ppid` [H]. |
+| `process.responsible_audit_token.pid` | The process responsible for it, such as the app that started a helper [H]. |
+| `process.signing_id`, `process.team_id` | Code-signing identifier and team ID [H]. [T] types `team_id` as nullable. What appears for unsigned code is **unverified**. |
+| `process.is_platform_binary` | Whether it is an Apple platform binary [H]. |
+| `event.open.fflag` | Open flags as the kernel applies them: `FREAD` (`0x1`) and `FWRITE` (`0x2`), not `O_RDONLY` [H]. |
+| `event.open.file.path`, `.path_truncated` | Target file. Paths over 16K are truncated, and with hard links the path given is one of several [H]. |
+
+No real `open` line from macOS 26 has been captured for this research, so
+the exact shape of the JSON (especially `time`, and `signing_id` for unsigned
+code) is **unverified**. honeyjar's parser treats every field as optional.
+
+**Events that cover reading a decoy.** `eslogger --list-events` on macOS 26.6
+lists 104 notify events. For a decoy:
+
+- `open`: every open, with `fflag`. Reading a file needs an open, and so does
+  mapping it (`mmap` takes an open descriptor) [H].
+- `clone` and `copyfile`: copy a file *without opening it* in the calling
+  process (`clonefile(2)`, the `copyfile` syscall). `cp` on APFS can clone [H].
+- `link`: a hard link gives the decoy a second path; opens through that path
+  report either path ("undefined") [H].
+- `rename` and `unlink`: the decoy is moved or deleted [H].
+- Not needed: `stat`, `getattrlist`, `access`, `lookup` and `readdir` show
+  metadata, not content. `close` follows an `open`. `read` events do not
+  exist in ES.
+
+**Filtering by target path.** Native ES clients can subscribe to only some
+target paths: `es_mute_path` with `ES_MUTE_PATH_TYPE_TARGET_LITERAL` plus
+`es_invert_muting(ES_MUTE_INVERSION_TYPE_TARGET_PATH)` (macOS 13), supported
+for `open`, `mmap`, `rename`, `unlink`, `link` and others [H]. `eslogger` has
+no option for it [M], so it streams the chosen events for **every** process
+and file, and any filtering happens after it. A native client would avoid
+that, but needs the `com.apple.developer.endpoint-security.client`
+entitlement, which Apple grants per developer, and a signed binary.
+
+**Event volume and CPU cost.** **Unverified.** Apple publishes no figures
+for `eslogger`. Third-party notes call `open` "noisy" and speak of
+"thousands per minute" on a normal Mac (not measured here). Clients that fall
+behind lose events: `global_seq_num` jumps when the kernel drops events for
+a client [H]. To measure on your own Mac (it prints counts, not content):
+
+```sh
+# Needs Full Disk Access for your terminal app. Prints only a time.
+time (sudo eslogger open | head -n 20000 > /dev/null)   # 20,000 events / elapsed seconds
+# in another window while it runs:
+top -l 2 -stats pid,command,cpu -o cpu | grep eslogger
+```
+
+**Permissions.** From [M], [F] and [H]:
+
+- `eslogger` must run as root [M].
+- The *responsible process* needs **Full Disk Access** (TCC service
+  `SystemPolicyAllFiles`) [M]. Run from a terminal, that is the terminal app.
+  Run as a launch daemon, it is `eslogger` itself: "Running eslogger as a
+  launch daemon requires eslogger itself to be authorized for Full Disk
+  Access" [M]. A launch daemon is its own responsible code; launchd is not
+  [F 756510].
+- A child process inherits its parent's responsible process, so a daemon
+  that *spawns* `eslogger` would need Full Disk Access for the parent
+  (a shell or a Python interpreter, which would then pass it to every script
+  it runs). honeyjar therefore runs `eslogger` as its own launch daemon.
+  The inheritance rule is from [F]; Apple calls the exact algorithm
+  undocumented and subject to change [F 756510].
+- Without it, the client cannot connect:
+  `ES_NEW_CLIENT_RESULT_ERR_NOT_PERMITTED`, logged as "Caller lacks TCC
+  authorization for Full Disk Access" [F 690476, 804548]. The exact text
+  `eslogger` prints on standard error is **unverified**.
+- Granting it: System Settings > Privacy & Security > Full Disk Access, add
+  `/usr/bin/eslogger` (press Cmd-Shift-G in the file dialog to type the
+  path) [M]. There is no API to request it [F]. **Unverified, and a known
+  risk:** developers report that a bare command-line tool cannot be selected,
+  or that its switch flips back off, on some macOS 15 and 26 releases
+  (26.2 named), and Apple DTS calls an app bundle the supported way
+  [F 804548]. If the grant does not stick on your Mac, live monitoring
+  cannot work there; `tripwire check` still does.
+- Managed Macs can grant it with an MDM Privacy Preferences Policy Control
+  profile (`com.apple.TCC.configuration-profile-policy`,
+  `SystemPolicyAllFiles`) [M].
+
 ### Fake events (tests)
 
 The test suite drives the same alert path with a fake event source, and
