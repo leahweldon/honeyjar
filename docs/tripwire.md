@@ -16,6 +16,8 @@ honeyjar tripwire test                       # simulated worm: check that alerts
 honeyjar tripwire check                      # reads since the last check (access times)
 honeyjar tripwire watch                      # live alerts (Linux, inotify)
 honeyjar tripwire service [--install]        # systemd user service for watch (Linux)
+honeyjar tripwire monitor install [--apply]  # live alerts with the process (macOS, eslogger)
+honeyjar tripwire monitor status             # is live monitoring working?
 honeyjar tripwire remove [ID...] --apply     # remove decoys, restoring changed files
 ```
 
@@ -187,6 +189,168 @@ Limits:
 - **Anything that changes the access time** looks like a read, including
   `touch`, backup restores and copy tools that preserve times.
 
+### macOS: `tripwire monitor` (Endpoint Security, live)
+
+`honeyjar tripwire monitor` gives macOS live alerts that name the process
+that touched a decoy: its executable, pid, code-signing ID and team, parent
+and responsible process. It uses Apple's `eslogger`, the Endpoint Security
+(ES) client that ships with macOS 13 and later. The research behind it,
+with sources, is in the next section.
+
+```sh
+honeyjar tripwire monitor install            # dry run: files, root steps, commands
+honeyjar tripwire monitor install --apply    # write your files; then run the steps yourself
+honeyjar tripwire monitor status             # daemons, agent, Full Disk Access, decoy list
+honeyjar tripwire monitor uninstall [--apply]
+```
+
+**How it works.** Three launchd jobs, split so that only two small pieces
+run as root and nothing parses events as root:
+
+```text
+eslogger (root daemon)  --all open/clone/copyfile/link/rename/unlink events-->  FIFO (root, 0600)
+filter   (root daemon)  --only lines naming a decoy path-->  events.jsonl (yours, 0600)
+monitor  (your agent)   --parse, match exactly, skip benign readers-->  alerts.log + notification
+```
+
+1. **eslogger daemon** (`honeyjar.tripwire.eslogger`, root):
+   `/usr/bin/eslogger open clone copyfile link rename unlink`, writing to a
+   FIFO. It is its own launchd job so that it is its own responsible process
+   for Full Disk Access; if honeyjar started it from another process, that
+   process would need Full Disk Access instead.
+2. **Filter daemon** (`honeyjar.tripwire.esfilter`, root): a single
+   standard-library Python file, installed root-owned in
+   `/Library/Application Support/honeyjar/` and run by Apple's
+   `/usr/bin/python3` (`-I -S -B`, so no user site-packages or environment).
+   It reads the FIFO and a root-only list of decoy paths, and keeps a line
+   only if it contains a decoy path as JSON would spell it. It does not parse
+   events, never opens a decoy or any other file an event names, and writes
+   kept lines to `events/events.jsonl`, owned by you with mode 0600, rotated
+   to `events.jsonl.1` at 1 MiB. A heartbeat in `events/status.json` holds
+   counters and the SHA-256 of the path list, never event content. It
+   refuses a path list or output folder that is a symlink, not owned by
+   root, or writable by others.
+3. **Monitor agent** (`honeyjar.tripwire.monitor`, you): runs
+   `honeyjar tripwire monitor run`, which follows `events.jsonl` (remembering
+   its position across restarts and rotation), parses each line, matches the
+   target path to a decoy exactly, skips benign readers and alerts like
+   `tripwire watch`. It looks up the parent's executable with `ps`; the
+   parent may have exited by then.
+
+It reports, per decoy: opened for reading (`open` with `FREAD`), opened for
+writing only, copied without opening (`clone`, `copyfile`), hard-linked,
+moved or deleted. It watches the whole-file decoys (`token-file`,
+`dotenv`), like `tripwire watch`; the bait decoys share files that real
+tools read all the time.
+
+**Installing.** `monitor install` prints what it writes, the root files the
+steps create and the commands; `--apply` writes only your own files: copies
+of the filter, path list and daemon definitions under
+`~/.honeyjar/tripwire/monitor/` (mode 0600, with their SHA-256), and the
+agent in `~/Library/LaunchAgents/`. honeyjar never runs `sudo` or
+`launchctl` for you. The printed steps:
+
+1. create `/Library/Application Support/honeyjar`, its `events` folder and
+   `/Library/Logs/honeyjar`, owned by root;
+2. install the filter (root-owned, 0644);
+3. install the decoy path list (root-only, 0600);
+4. install the two daemons in `/Library/LaunchDaemons`;
+5. start the filter;
+6. give `/usr/bin/eslogger` Full Disk Access (by hand, in System Settings);
+7. start eslogger;
+8. start the agent (as you, no sudo).
+
+The filter needs Apple's Command Line Tools for `/usr/bin/python3`; without
+them `install` stops and says to run `xcode-select --install`.
+
+After planting or removing decoys, run `monitor install --apply` again and
+only step 3; the filter notices the new list within 30 seconds.
+`monitor status` says when its copy is out of date (it compares the
+SHA-256 in the heartbeat; it cannot read the root-only list).
+
+**Status.** `monitor status` checks, without root: the installed files are
+root-owned and match what this honeyjar version installs; the three jobs
+are loaded and running (`launchctl print`); the filter's heartbeat is
+recent; Full Disk Access; the decoy list. Each problem comes with the
+command or setting that fixes it, and the exit code is 1 if any check
+fails. Full Disk Access is reported:
+
+- **granted** when events are arriving;
+- **missing** when eslogger's error log (`/Library/Logs/honeyjar/eslogger.log`)
+  says Endpoint Security refused it (matched loosely: "not permitted",
+  "TCC", "Full Disk Access"; the exact wording is unverified);
+- **probably missing** when the filter has run for two minutes without a
+  single event;
+- **unknown** otherwise.
+
+**Permissions.** Root for the two daemons, and Full Disk Access for
+`/usr/bin/eslogger` (System Settings > Privacy & Security > Full Disk
+Access: click +, press Cmd-Shift-G, type `/usr/bin/eslogger`). Nothing else
+gets Full Disk Access: not Python, not a shell, not honeyjar. Granting it to
+a bare command-line tool is unreliable on some macOS versions (see
+the research notes below); if the switch does not stay on, live monitoring
+cannot work on that Mac and `tripwire check` remains.
+
+**Privacy.** eslogger sees every open on the Mac, by every user. That
+stream passes only through the root-only FIFO and the filter's memory and
+is not written to disk. (If launchd ever starts eslogger while the FIFO is
+missing, it creates a regular file at that path; the filter replaces it
+with the FIFO and restarts eslogger.) What reaches disk is the lines about
+decoys, which hold the acting process's details (path, pid, signing,
+parent, and the `stat` metadata of the files involved), readable only by
+you. The root-only path list holds the decoy paths. eslogger's error log
+in `/Library/Logs/honeyjar/` is created by launchd and capped at 256 KiB by
+the filter, which never reads it; `monitor status` reads its last 8 KiB to
+spot a Full Disk Access refusal, if launchd made it readable.
+
+**Overhead.** **Unverified**: no measurement exists yet on a real Mac.
+eslogger serialises every open on the system to JSON, and the filter does
+a substring test per line, so cost scales with how many files the Mac opens
+(builds, indexing and browsers open many). If the filter falls behind, the
+FIFO fills and eslogger blocks; Endpoint Security then drops events for
+eslogger (the header's `global_seq_num` note), which honeyjar does not
+detect. To see the cost on your Mac after installing:
+
+```sh
+top -l 2 -stats pid,command,cpu,mem -o cpu | grep -E 'eslogger|python3'
+honeyjar tripwire monitor status   # "N events read" grows with the stream
+```
+
+**Limits.**
+
+- Apple calls eslogger's output "NOT API": a macOS update can change it.
+  honeyjar treats every field as optional and skips lines it cannot parse,
+  so a format change shows as no alerts, not as a crash. `tripwire test`
+  checks the access-time path; check live alerts after updates by reading a
+  decoy yourself (`cat ~/.config/release-bot/token > /dev/null`) and looking
+  at `tripwire status`.
+- eslogger is notify-only: it reports a read, it cannot block it.
+- Reads while the daemons or the agent are stopped: the daemons'
+  `events.jsonl` keeps the lines while the agent is down, and the agent
+  alerts when it comes back; nothing records reads while eslogger is down.
+- Malware with root can stop the daemons, delete the log, or read files in
+  ways it chooses; see the threat model below.
+- One user: the daemons are installed for the user who ran `install`.
+
+**Not yet tried on a real Mac.** The tests use synthetic eslogger output
+and never run eslogger, sudo or launchd, so these are unverified until the
+steps are run on a Mac:
+
+- that `/usr/bin/eslogger` can be given Full Disk Access and keeps it
+  (reported unreliable for bare command-line tools on some versions);
+- the exact JSON eslogger prints on macOS 26 (field names follow Apple's
+  header and a third-party model; `time` format and `signing_id` for
+  unsigned code are guesses the parser tolerates);
+- launchd opening a FIFO as eslogger's `StandardOutPath` (the filter keeps
+  the FIFO open, so the open should not block);
+- Apple's `/usr/bin/python3` (a Command Line Tools shim) starting under
+  launchd as root;
+- the owner and mode launchd gives `eslogger.log`, and the wording of
+  eslogger's errors;
+- CPU and event volume.
+- Benign readers are matched by signing ID; the list and its rules are in
+  [False alarms](#false-alarms).
+
 ### macOS live monitoring: research notes on `eslogger`
 
 These notes record what Apple documents about `eslogger` and Endpoint
@@ -320,9 +484,13 @@ runs the real inotify and access-time paths on Linux and macOS CI.
 
 Each alert is a line in `~/.honeyjar/tripwire/alerts.log` (mode 0600,
 opened append-only, one JSON object per line): the time, the decoy's ID,
-what happened (opened, read, deleted, moved), the detection backend, and
-the process name, PID and executable when known. Nothing from a decoy's
-content is logged. A desktop notification goes out at the same time:
+what happened (opened, read, opened for writing, copied, hard-linked,
+deleted, moved), the detection backend, and the process name, PID and
+executable when known. With Endpoint Security it also has the signing ID
+(empty for unsigned code, shown as "unsigned"), team ID, whether the
+program is an Apple platform binary, and the parent and responsible
+process IDs (and the parent's executable, when `ps` still finds it).
+Nothing from a decoy's content is logged. A desktop notification goes out at the same time:
 `osascript` on macOS, `notify-send` on Linux. `--no-notify` turns it off.
 On Linux without `notify-send` (Debian and Ubuntu package it as
 `libnotify-bin`), `tripwire watch`, `tripwire test` and `tripwire status`
@@ -347,23 +515,50 @@ honeyjar never reads its own decoys: scans, `harden`, `report` and
 remove` marks a decoy as being removed first, so a running `watch` ignores
 the restore.
 
-Other programs that open files for good reasons:
+Other programs open files for good reasons. When the backend says which
+process it was, reads by these are logged with the reason and do not
+notify; `--include-benign` (on `watch` and `monitor run`) alerts on them
+too. The list lives in one place,
+[`src/honeyjar/tripwire/benign.py`](../src/honeyjar/tripwire/benign.py).
 
-| Reader | Examples |
+**macOS (Endpoint Security): by signing ID, never by name.** A read is
+benign only when the process's code-signing ID is on this list **and** it
+is an Apple platform binary or runs from a folder System Integrity
+Protection keeps read-only (`/System`, `/usr/bin`, `/usr/sbin`,
+`/usr/libexec`, `/bin`, `/sbin`, `/Library/Apple`). The second rule is
+needed because any program can sign itself ad hoc with any signing ID.
+IDs checked with `codesign -dv` on macOS 26.6:
+
+| Reader | Signing IDs |
 | --- | --- |
-| Search indexers | Spotlight (`mds`, `mdworker`), GNOME Tracker, KDE Baloo, `updatedb` |
-| Backups | Time Machine (`backupd`), Déjà Dup, restic, Borg, rsync |
-| Sync | iCloud Drive (`bird`, `cloudd`), Dropbox, Nextcloud, Syncthing |
-| Antivirus | XProtect, ClamAV |
-| Editors and viewers | VS Code, Vim, Emacs, Quick Look, `less` |
+| Spotlight | `com.apple.mds`, `com.apple.mds_stores`, `com.apple.mdworker`, `com.apple.mdworker_shared`, `com.apple.mdbulkimport`, `com.apple.corespotlightd` |
+| Time Machine | `com.apple.backupd`, `com.apple.backupd-helper` |
+| iCloud and File Provider | `com.apple.bird`, `com.apple.cloudd`, `com.apple.fileproviderd` |
+| Document versions | `com.apple.revisiond` |
+| XProtect | `com.apple.XProtectFramework.XProtect`, `com.apple.XprotectFramework.AnalysisService` |
+| Quick Look | `com.apple.QuickLookDaemon`, `com.apple.quicklook.ThumbnailsAgent` |
 
-When the backend reports the process (Linux, when honeyjar finds it in
-`/proc`), reads by these programs are logged with the reason and do not
-notify. `tripwire watch --include-benign` alerts on them too. Access-time
-checks cannot tell readers apart, so on macOS a Spotlight or backup read
-shows up as an alert. Whether Spotlight indexes files in hidden folders
-such as `~/.config` is not documented. If one decoy keeps firing at the
-same time of day, check your backup schedule before assuming the worst.
+Editors, viewers and command-line tools are deliberately **not** on the
+macOS list. Malware can run `cat` or `less` on a decoy and read the output,
+and a malicious editor extension runs inside the editor under the editor's
+signature, so a read by VS Code or Vim alerts. Third-party sync and backup
+tools (Dropbox and others) are not listed either: their signing IDs and
+team IDs were not verified. Expect alerts from them, and from any tool you
+point at the decoy folders yourself.
+
+**Linux (inotify): by process name**, because honeyjar only learns the
+name from `/proc`: GNOME Tracker, KDE Baloo, `updatedb`/`plocate`, Déjà Dup,
+duplicity, restic, Borg, rsync, rclone, Syncthing, Dropbox, Insync,
+Nextcloud, ownCloud, MEGAsync, ClamAV, and the editors VS Code, Cursor,
+Vim, Neovim, Emacs, nano, gedit, Kate, Sublime Text, `less` and `more`.
+A name is easy to fake, so on Linux this list trades some detection for
+fewer false alarms.
+
+**Access-time checks** cannot tell readers apart, so with `tripwire check`
+a Spotlight or backup read shows up as an alert. Whether Spotlight indexes
+files in hidden folders such as `~/.config` is not documented. If one
+decoy keeps firing at the same time of day, check your backup schedule
+before assuming the worst.
 
 ## Threat model
 
@@ -377,9 +572,25 @@ They do not catch:
 - An attacker who reads only specific real files and never touches a decoy.
 - Malware that recognises honeyjar's decoys (for example by reading the
   registry first, or by checking for the decoy names in this document).
-- Reads while detection is off: `watch` not running, or no `check` since.
+- Reads while detection is off: `watch` or the monitor daemons not
+  running, or no `check` since.
 - Malware running as root, which can read files without changing access
-  times and can stop honeyjar.
+  times, stop honeyjar's daemons, delete their log, or mute itself in
+  Endpoint Security.
+- Events Endpoint Security drops when eslogger or the filter falls behind
+  (honeyjar does not detect drops), and changes to eslogger's output in a
+  macOS update.
+
+The monitor's root side is kept small on purpose: eslogger is Apple's,
+and the filter is one standard-library file that root owns, run by Apple's
+Python with user configuration ignored. It reads only its FIFO and its
+path list, parses no event, and writes only into its own root-owned folder.
+Other processes can shape event lines (through file names, for example),
+but the filter only searches them for fixed byte strings and copies them. Code running as you
+can still change the staged copies in `~/.honeyjar/tripwire/monitor/`
+before you install them; `monitor install` prints their SHA-256 and
+`monitor status` checks that the installed files match what honeyjar
+would install.
 - Anything that never reads files, such as malware that only reads
   environment variables.
 

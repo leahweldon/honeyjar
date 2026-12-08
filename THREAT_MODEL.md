@@ -31,7 +31,8 @@ predictable places, and installing a package can run arbitrary code.
 | Install scripts running on `npm install` and similar | `harden` disables install scripts where the tool supports it and sets a 7-day release cooldown, so freshly published malicious versions are skipped. |
 | Secrets kept in shell history | `harden` removes the history lines that contain them and recommends ignore-space settings. |
 | honeyjar's own changes going wrong | Dry run by default, confirmation per change, atomic edits, encrypted backups with the key in the OS keychain, and `honeyjar undo`. |
-| Silent harvesting | `tripwire` plants decoy credentials. Reading a watched decoy raises a local alert (live with inotify on Linux, at the next `tripwire check` on macOS), and a planted canarytokens.org AWS key emails you when it is used, so you know to rotate. |
+| Silent harvesting | `tripwire` plants decoy credentials. Reading a watched decoy raises a local alert (live with inotify on Linux; on macOS live with Endpoint Security through `tripwire monitor`, naming the process and its code signature, or at the next `tripwire check`), and a planted canarytokens.org AWS key emails you when it is used, so you know to rotate. |
+| honeyjar's root component being turned against you | `tripwire monitor` runs only Apple's `eslogger` and one root-owned, standard-library filter file as root. The filter reads only its FIFO and a root-only list of decoy paths, never opens a decoy or any file an event names, parses no event (it searches lines for fixed strings), and writes only into its own root-owned folder. honeyjar never runs `sudo`; you run the printed steps. Full Disk Access goes to `/usr/bin/eslogger` only. |
 | honeyjar itself leaking secrets | No network access, redacted output only, no secret values in reports or logs. |
 | A shared report or snapshot used to guess secrets | Fingerprints are HMAC-SHA256 with a per-machine key that never leaves the machine, so guesses cannot be checked offline. |
 
@@ -55,11 +56,25 @@ predictable places, and installing a package can run arbitrary code.
 - **Targeted attackers who avoid decoys.** Tripwires catch broad harvesting,
   not an attacker who reads only one specific file, or one that reads
   honeyjar's registry to learn which files are decoys.
-- **Reads honeyjar cannot see.** Reads while `tripwire watch` is not running,
-  reads by root that do not change access times, and on macOS anything
-  between checks beyond the first read. Detection is after the fact: an
-  alert means a decoy was read, not that the theft was stopped. See
-  [docs/tripwire.md](docs/tripwire.md#threat-model).
+- **Reads honeyjar cannot see.** Reads while `tripwire watch` or the
+  monitor daemons are not running, reads by root that do not change access
+  times, on macOS anything between checks beyond the first read, and events
+  Endpoint Security drops when eslogger falls behind. Detection is after
+  the fact: an alert means a decoy was read, not that the theft was
+  stopped. See [docs/tripwire.md](docs/tripwire.md#threat-model).
+- **Benign-reader spoofing on Linux, and trusted programs on macOS.** On
+  Linux a reader is recognised by process name, which malware can choose.
+  On macOS a reader must carry an Apple signing ID and be an Apple platform
+  binary (or live in a SIP-protected folder), but malware that gets
+  Spotlight or Time Machine to read a decoy for it is not caught.
+- **Changes to eslogger's output.** Apple says it is not an API; a macOS
+  update can change it so that honeyjar's parser stops matching, which
+  shows as no alerts.
+- **Tampering before you install the root side.** Staged copies under
+  `~/.honeyjar/tripwire/monitor/` are yours until the printed `sudo install`
+  commands copy them, so code running as you could change them first.
+  `monitor install` prints their SHA-256, and `monitor status` checks the
+  installed files against what honeyjar would install.
 - **Secrets outside the scanned locations**, such as browser sessions,
   password managers, CI systems and cloud consoles.
 - **Malicious code itself.** honeyjar does not inspect packages or block installs.
@@ -88,3 +103,6 @@ predictable places, and installing a package can run arbitrary code.
   reads keychain dialogs before answering them.
 - Tripwire alerts are local. Any future feature that needs a network call will
   be opt-in and documented in SECURITY.md first.
+- For `tripwire monitor`: System Integrity Protection is on (it protects
+  `/usr/bin/eslogger`, `/usr/bin/python3` and the signing checks for benign
+  readers), and the user reads the printed root steps before running them.
