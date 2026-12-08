@@ -10,6 +10,8 @@ machine, lock them down, and plant decoys that tell you when something goes
 looking.** Local-first: no network calls, no telemetry, secrets never shown in
 full.
 
+<img alt="Terminal demo on a fake home: honeyjar scan finds 33 findings in 26 files (15 critical), honeyjar report scores it 12 of 100, grade F, honeyjar harden prints a dry-run plan, and honeyjar tripwire plants two decoys and passes its simulated-worm test with one alert per decoy." src="https://raw.githubusercontent.com/leahweldon/honeyjar/main/docs/images/demo.gif" width="800">
+
 ## Install
 
 Requires Python 3.12 or later on macOS or Linux.
