@@ -12,7 +12,8 @@ the kept lines, matches paths exactly, skips benign readers and alerts.
 
 Kept lines go to ``events.jsonl`` in the output folder, owned by the user
 and readable only by them, rotated to ``events.jsonl.1`` at 1 MiB.
-``status.json`` there is a heartbeat with counters, never event content.
+``status.json`` there is a heartbeat with counters, never event content: every
+30 s, and within a second of a decoy match.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ MAX_LINE = 1 << 20  # longer lines are dropped; open events are a few KiB
 ROTATE_BYTES = 1 << 20
 ERR_LOG_BYTES = 256 << 10
 HEARTBEAT = 30.0
+MATCH_BEAT = 1.0  # after a decoy match, update status.json at most this often
 READ_TIMEOUT = 5.0
 LAUNCHCTL = "/bin/launchctl"
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -161,6 +163,7 @@ class Filter:
         self.counts = {"lines": 0, "matched": 0, "dropped": 0}
         self.started = now_text()
         self.problem: str | None = None
+        self.fresh = False  # a match since the last heartbeat
         self.reload()
 
     def reload(self) -> None:
@@ -179,11 +182,13 @@ class Filter:
         self.counts["lines"] += 1
         if any(n in line for n in self.needles):
             self.counts["matched"] += 1
+            self.fresh = True
             self.output.write(line)
 
     def heartbeat(self) -> None:
         if self.err_log:
             cap_log(self.err_log)
+        self.fresh = False
         data: dict[str, object] = {
             "schema_version": SCHEMA_VERSION, "pid": os.getpid(), "started": self.started,
             "updated": now_text(), "paths": self.path_count,
@@ -199,10 +204,11 @@ class Filter:
         """Read lines from ``fd`` until end of file (never, for the FIFO opened read-write)."""
         buffer = b""
         skipping = False
-        last = clock()
+        last = beat = clock()
         self.heartbeat()
         while True:
-            ready, _, _ = select.select([fd], [], [], READ_TIMEOUT)
+            wait = MATCH_BEAT if self.fresh else READ_TIMEOUT
+            ready, _, _ = select.select([fd], [], [], wait)
             chunk = os.read(fd, 1 << 16) if ready else b""
             if ready and not chunk:
                 break
@@ -219,10 +225,14 @@ class Filter:
             if len(buffer) > MAX_LINE:
                 buffer, skipping = b"", True
                 self.counts["dropped"] += 1
-            if clock() - last >= heartbeat:
+            now = clock()
+            if now - last >= heartbeat:
                 self.reload()
                 self.heartbeat()
-                last = clock()
+                last = beat = now
+            elif self.fresh and now - beat >= MATCH_BEAT:
+                self.heartbeat()
+                beat = now
         if buffer and not skipping:
             self.line(buffer)
         self.heartbeat()

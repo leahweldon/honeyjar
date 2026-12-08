@@ -253,6 +253,35 @@ def test_filter_status_heartbeat(decoy_home: Path, root_side: tuple[Path, Path])
     assert not (out / (esfilter.STATUS + ".tmp")).exists()
 
 
+def test_filter_reports_a_match_soon(
+    decoy_home: Path, root_side: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, out = root_side
+    filler = "x" * 1000
+    match = _fixture_lines(decoy_home)[0]
+    stream = paths.parent / "stream"  # three 64 KiB reads: no match, a match, no match
+    stream.write_text("\n".join([filler] * 70 + [match] + [filler] * 70 + [filler] * 70) + "\n")
+    output = esfilter.Output(str(out), os.getuid(), os.getgid(), os.getuid())
+    filt = esfilter.Filter(str(paths), output, os.getuid())
+    beats: list[int] = []
+    real_heartbeat = filt.heartbeat
+
+    def heartbeat() -> None:
+        beats.append(filt.counts["matched"])
+        real_heartbeat()
+
+    monkeypatch.setattr(filt, "heartbeat", heartbeat)
+    ticks = iter(range(0, 1000, 2))
+    fd = os.open(stream, os.O_RDONLY)
+    try:
+        filt.run(fd, clock=lambda: float(next(ticks)))
+    finally:
+        os.close(fd)
+        output.close()
+    assert beats == [0, 1, 1]  # start, right after the match, end of stream
+    assert filt.fresh is False
+
+
 def test_filter_rotates_its_log(decoy_home: Path, root_side: tuple[Path, Path]) -> None:
     paths, out = root_side
     lines = _fixture_lines(decoy_home)
