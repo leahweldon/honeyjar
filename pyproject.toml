@@ -1,22 +1,29 @@
 [project]
 name = "honeyjar"
-version = "0.1.0"
+version = "1.0.0"
 description = "Local-first scanner, hardener and tripwire for plaintext developer credentials."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-authors = [
-    { name = "Leah Weldon", email = "123559084+leahweldon@users.noreply.github.com" }
-]
+authors = [{ name = "Leah Weldon" }]
 requires-python = ">=3.12"
+keywords = [
+    "security", "credentials", "secrets", "supply-chain", "malware", "honeytoken",
+    "decoy", "tripwire", "keychain", "npm", "pypi", "cli",
+]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Security",
+    "Topic :: Software Development",
+    "Topic :: Utilities",
 ]
 dependencies = [
     "cryptography>=50.0.2",
@@ -29,6 +36,13 @@ dependencies = [
 
 [project.scripts]
 honeyjar = "honeyjar.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/leahweldon/honeyjar"
+Documentation = "https://github.com/leahweldon/honeyjar/tree/main/docs"
+Repository = "https://github.com/leahweldon/honeyjar"
+Issues = "https://github.com/leahweldon/honeyjar/issues"
+Changelog = "https://github.com/leahweldon/honeyjar/blob/main/CHANGELOG.md"
 
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14.0"]
