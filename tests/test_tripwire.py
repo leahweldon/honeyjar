@@ -427,7 +427,7 @@ def test_watch_alerts_and_logs(home: Path, notifications: list[list[str]]) -> No
     assert len(notifications) == 1
     assert "release-bot/token was read by node (pid 4242)" in " ".join(notifications[0])
     status = _plain(_cli("tripwire", "status", "--home", str(home)))
-    assert "opened (inotify), node pid 4242 (/usr/local/bin/node)" in status
+    assert "token opened, node pid 4242 (/usr/local/bin/node)" in status
     assert "present" in status
 
 
@@ -447,14 +447,14 @@ def test_benign_readers_are_logged_but_not_alerted(
 ) -> None:
     _plant(home, "--only", "token-file")
     token = _registry(home).decoys[0].id
-    spotlight = ProcessInfo(99, "mdworker_shared")
-    assert _watch(home, [_event(token, process=spotlight)]) == [token]
+    indexer = ProcessInfo(99, "tracker-miner-fs-3")
+    assert _watch(home, [_event(token, process=indexer)]) == [token]
     [alert] = AlertLog(home).read()
-    assert alert.ignored == "benign reader mdworker_shared"
+    assert alert.ignored == "benign reader tracker-miner-fs-3"
     assert notifications == []
     status = _plain(_cli("tripwire", "status", "--home", str(home)))
     assert "1 read(s) by known benign readers ignored" in status
-    _watch(home, [_event(token, process=spotlight)], include_benign=True)
+    _watch(home, [_event(token, process=indexer)], include_benign=True)
     assert AlertLog(home).read()[-1].ignored is None
 
 

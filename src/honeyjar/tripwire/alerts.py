@@ -21,29 +21,12 @@ from pathlib import Path
 from typing import Any
 
 from honeyjar.files import ensure_private_dir
+from honeyjar.tripwire.benign import benign_reason
 from honeyjar.tripwire.registry import TIME_FORMAT, TRIPWIRE_DIR
 
 ALERT_LOG = TRIPWIRE_DIR / "alerts.log"
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _NOTIFY_TIMEOUT = 5
-
-#: Programs that read files for indexing, backup, sync, scanning or editing.
-#: A read by one of these is logged as ignored and does not notify.
-BENIGN_READERS = frozenset({
-    # macOS
-    "mds", "mds_stores", "mdworker", "mdworker_shared", "backupd", "backupd-helper",
-    "fseventsd", "bird", "cloudd", "fileproviderd", "Dropbox", "XProtect",
-    "XprotectService", "MRT", "quicklookd", "QuickLookUIService", "revisiond",
-    # Linux indexers, backup, sync and antivirus
-    "tracker-miner-fs", "tracker-miner-fs-3", "tracker-extract", "tracker-extract-3",
-    "baloo_file", "baloo_file_extractor", "updatedb", "plocate", "mlocate", "locate",
-    "deja-dup", "duplicity", "restic", "borg", "rsync", "rclone", "syncthing",
-    "dropbox", "insync", "nextcloud", "owncloud", "megasync", "clamd", "clamscan",
-    "clamdscan", "freshclam",
-    # editors and viewers
-    "code", "code-insiders", "cursor", "vim", "nvim", "vi", "emacs", "nano", "gedit",
-    "kate", "less", "more", "subl", "TextEdit",
-})  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,19 +34,27 @@ class ProcessInfo:
     pid: int
     name: str
     exe: str | None = None
+    # Endpoint Security only: "" signing_id means unsigned.
+    ppid: int | None = None
+    parent_exe: str | None = None
+    responsible_pid: int | None = None
+    signing_id: str | None = None
+    team_id: str | None = None
+    platform_binary: bool | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        """Name, pid and exe, plus whichever other fields the backend reported."""
+        found = {k: getattr(self, k) for k in self.__slots__}
+        return {k: v for k, v in found.items() if v is not None or k in {"name", "pid", "exe"}}
 
 
 @dataclass(frozen=True, slots=True)
 class AccessEvent:
     decoy_id: str
-    kind: str  # open | read | atime | missing | moved
+    kind: str  # open | read | write | copied | linked | atime | missing | moved
     time: datetime
-    backend: str  # inotify | atime | fake
+    backend: str  # inotify | endpoint-security | atime | fake
     process: ProcessInfo | None = None
-
-
-def is_benign(process: ProcessInfo | None) -> bool:
-    return process is not None and process.name in BENIGN_READERS
 
 
 Notifier = Callable[[str, str], None]
@@ -112,6 +103,9 @@ def notify(title: str, message: str, platform: str | None = None) -> None:
         run_notifier([sendr, "--urgency=critical", "--app-name=honeyjar", title, message])
 
 
+VERBS = {"write": "opened for writing", "copied": "copied", "linked": "hard-linked"}
+
+
 @dataclass(frozen=True, slots=True)
 class Alert:
     time: str
@@ -128,8 +122,11 @@ class Alert:
             return f"{self.decoy} was {'deleted' if self.event == 'missing' else 'moved'}"
         who = "an unknown process"
         if self.process:
-            who = f"{self.process['name']} (pid {self.process['pid']})"
-        return f"{self.decoy} was read by {who}"
+            who = f"{self.process['name']} (pid {self.process['pid']}"
+            if "signing_id" in self.process:
+                who += f", {self.process['signing_id'] or 'unsigned'}"
+            who += ")"
+        return f"{self.decoy} was {VERBS.get(self.event, 'read')} by {who}"
 
 
 class AlertLog:
@@ -170,13 +167,8 @@ def record(
     notifier: Notifier | None = notify,
 ) -> Alert:
     """Log ``event`` and notify, unless it came from a known benign reader."""
-    process = None
-    if event.process is not None:
-        process = {"name": event.process.name, "pid": event.process.pid,
-                   "exe": event.process.exe}  # fmt: skip
-    ignored = None
-    if is_benign(event.process) and not include_benign:
-        ignored = f"benign reader {event.process.name}"  # type: ignore[union-attr]
+    process = None if event.process is None else event.process.as_dict()
+    ignored = None if include_benign else benign_reason(event.process, event.backend)
     alert = Alert(
         time=event.time.astimezone(UTC).strftime(TIME_FORMAT), decoy=event.decoy_id,
         event=event.kind, backend=event.backend, process=process, test=test, ignored=ignored,
