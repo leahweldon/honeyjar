@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from honeyjar import keychain, migrations
+from honeyjar.tripwire import monitor
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 FAKE_HOME_SRC = FIXTURES_DIR / "fake_home"
@@ -153,3 +154,14 @@ def no_launchctl_or_ps(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr("honeyjar.tripwire.monitor.launchctl_print", refuse)
     monkeypatch.setattr("honeyjar.tripwire.eslog.parent_exe", refuse)
+
+
+@pytest.fixture(autouse=True)
+def no_system_library(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Point the monitor's root-side paths at an empty temp folder, never /Library."""
+    empty = tmp_path_factory.mktemp("no_library")
+    layout = monitor.Layout(root=empty / "honeyjar", daemons=empty / "LaunchDaemons",
+                            logs=empty / "Logs")  # fmt: skip
+    monkeypatch.setattr(monitor, "LAYOUT", layout)
