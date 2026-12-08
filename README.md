@@ -652,9 +652,13 @@ $ honeyjar tripwire remove --home fake_home --apply
   removed dotenv:~/projects/legacy-billing-api/.env
 ```
 
-Live monitoring on macOS:
+Live monitoring on macOS. Its launchd agent runs honeyjar installed as a
+tool, never a checkout: launchd may not start programs in `~/Desktop`,
+`~/Documents` or `~/Downloads` (they fail with exit 126), and `install`
+stops with these instructions until there is one:
 
 ```sh
+uv tool install .                            # from your checkout (or: pipx install .), not --editable
 honeyjar tripwire monitor install            # dry run: your files, root files, numbered steps
 honeyjar tripwire monitor install --apply    # write your files, then run the printed steps
 honeyjar tripwire monitor status             # daemons, agent, Full Disk Access, decoy list
@@ -666,9 +670,16 @@ Mac into a root-only pipe. A second root daemon, one standard-library
 Python file run by Apple's `/usr/bin/python3`, keeps only the lines that
 name a decoy, in a log only you can read. It never opens a decoy and
 parses nothing. Your agent parses those lines, skips benign readers and
-alerts. honeyjar never runs `sudo` or `launchctl` itself. The design,
-permissions, privacy, overhead, and what is not yet verified on a real
-Mac are in [docs/tripwire.md](docs/tripwire.md#macos-tripwire-monitor-endpoint-security-live).
+alerts. honeyjar never runs `sudo` or `launchctl` itself. `monitor status`
+explains launchd's exit codes in plain words and shows how old the
+filter's counts are.
+
+On macOS 26.6.2, Full Disk Access for `/usr/bin/eslogger` worked, both
+daemons ran, and reading a decoy registered in the filter. During normal
+desktop use that was about 190 events a second, with eslogger at about
+0.1% CPU and 4.5 MB and the filter at about 0.0% CPU and 12 MB. The
+design, permissions, privacy, overhead, and what is still unverified are
+in [docs/tripwire.md](docs/tripwire.md#macos-tripwire-monitor-endpoint-security-live).
 
 `tripwire test` runs a harmless simulated worm: a child Python process that
 reads the watched decoys and prints only counts (no network, no writes),
@@ -715,7 +726,7 @@ must ignore a user-level cutoff, use `exclude-newer = false`.
 3. **Report:** scoring, snapshots, before/after, HTML and Markdown output. *(done)*
 4. **Harden:** permissions, package-manager settings and shell history with dry run, encrypted backups and undo; the vault, `exec`, and migrations of plaintext tokens into the OS keychain. *(done)*
 5. **Tripwire:** decoy credentials with local read alerts: inotify on Linux, access-time checks on macOS, bring-your-own canary tokens. *(done)*
-   - **5b. macOS live monitoring:** Endpoint Security through `eslogger`, with the reading process identified. *(in progress: not yet tried on a real Mac)*
+   - **5b. macOS live monitoring:** Endpoint Security through `eslogger`, with the reading process identified. *(in progress: daemons and Full Disk Access work on macOS 26.6.2; notification agent being re-tested as a tool install)*
 
 ## Development
 

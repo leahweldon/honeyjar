@@ -227,11 +227,13 @@ monitor  (your agent)   --parse, match exactly, skip benign readers-->  alerts.l
    events, never opens a decoy or any other file an event names, and writes
    kept lines to `events/events.jsonl`, owned by you with mode 0600, rotated
    to `events.jsonl.1` at 1 MiB. A heartbeat in `events/status.json` holds
-   counters and the SHA-256 of the path list, never event content. It
+   counters and the SHA-256 of the path list, never event content; it is
+   written every 30 seconds, and within a second of a decoy match. It
    refuses a path list or output folder that is a symlink, not owned by
    root, or writable by others.
 3. **Monitor agent** (`honeyjar.tripwire.monitor`, you): runs
-   `honeyjar tripwire monitor run`, which follows `events.jsonl` (remembering
+   `honeyjar tripwire monitor run` from honeyjar installed as a tool (see
+   below), which follows `events.jsonl` (remembering
    its position across restarts and rotation), parses each line, matches the
    target path to a decoy exactly, skips benign readers and alerts like
    `tripwire watch`. It looks up the parent's executable with `ps`; the
@@ -242,6 +244,26 @@ writing only, copied without opening (`clone`, `copyfile`), hard-linked,
 moved or deleted. It watches the whole-file decoys (`token-file`,
 `dotenv`), like `tripwire watch`; the bait decoys share files that real
 tools read all the time.
+
+**honeyjar as a tool.** launchd cannot start programs in `~/Desktop`,
+`~/Documents` or `~/Downloads`: macOS privacy protection (TCC) blocks
+them, and the agent shows `spawn scheduled` with last exit 126. So the
+agent never runs honeyjar from a checkout or its `.venv`. `monitor install`
+looks for a tool install in uv's or pipx's command folder
+(`UV_TOOL_BIN_DIR`, `PIPX_BIN_DIR` or `XDG_BIN_HOME` if set, then
+`~/.local/bin`) and stops with install instructions if there is none, or if
+that `honeyjar`, the Python it runs, or the source of an editable install
+resolves into one of those folders. Install it from your checkout:
+
+```sh
+uv tool install .           # or: pipx install .   (not --editable)
+~/.local/bin/honeyjar --version
+honeyjar tripwire monitor install --apply   # the agent now runs ~/.local/bin/honeyjar
+```
+
+The tool is a copy: after pulling a new honeyjar, run
+`uv tool install --reinstall .` (or `pipx install --force .`) and then the
+install steps again.
 
 **Installing.** `monitor install` prints what it writes, the root files the
 steps create and the commands; `--apply` writes only your own files: copies
@@ -260,6 +282,10 @@ agent in `~/Library/LaunchAgents/`. honeyjar never runs `sudo` or
 7. start eslogger;
 8. start the agent (as you, no sudo).
 
+Steps 5, 7 and 8 stop the job first if it is loaded, so running all the
+steps again (after upgrading honeyjar, for example) restarts everything
+with the new files.
+
 The filter needs Apple's Command Line Tools for `/usr/bin/python3`; without
 them `install` stops and says to run `xcode-select --install`.
 
@@ -271,9 +297,34 @@ SHA-256 in the heartbeat; it cannot read the root-only list).
 **Status.** `monitor status` checks, without root: the installed files are
 root-owned and match what this honeyjar version installs; the three jobs
 are loaded and running (`launchctl print`); the filter's heartbeat is
-recent; Full Disk Access; the decoy list. Each problem comes with the
-command or setting that fixes it, and the exit code is 1 if any check
-fails. Full Disk Access is reported:
+recent; Full Disk Access; the decoy list; and that the agent's program
+is a tool install launchd may start. Each problem comes with the command
+or setting that fixes it (and, for a stopped job, its log), and the exit
+code is 1 if any check fails.
+
+A stopped job shows launchd's state and last exit code in plain words. The
+common ones:
+
+| Exit | Meaning |
+| --- | --- |
+| 1 | the program failed; its log says why |
+| 2 | honeyjar stopped with an error, for example a missing setup step; its log says why |
+| 64 | started with wrong arguments (`EX_USAGE`) |
+| 77 | permission denied (`EX_NOPERM`) |
+| 78 | launchd could not set the job up, often a missing or unreadable file (`EX_CONFIG`) |
+| 126 | launchd found the program but was not allowed to run it; for a program in `~/Desktop`, `~/Documents` or `~/Downloads`, privacy protection blocks it |
+| 127 | launchd could not find the program |
+
+`spawn scheduled` means launchd will try again after its throttle
+interval (10 seconds by default). A job stopped by a signal also shows it,
+for example `last stopped by Killed: 9`.
+
+The heartbeat line reads like `22,505 events read, 2 about decoys,
+updated 4s ago`. The counts are as of that update: every 30 seconds, and
+within a second of a decoy match, so a read shows up in the count about a
+second later.
+
+Full Disk Access is reported:
 
 - **granted** when events are arriving;
 - **missing** when eslogger's error log (`/Library/Logs/honeyjar/eslogger.log`)
@@ -287,9 +338,10 @@ fails. Full Disk Access is reported:
 `/usr/bin/eslogger` (System Settings > Privacy & Security > Full Disk
 Access: click +, press Cmd-Shift-G, type `/usr/bin/eslogger`). Nothing else
 gets Full Disk Access: not Python, not a shell, not honeyjar. Granting it to
-a bare command-line tool is unreliable on some macOS versions (see
-the research notes below); if the switch does not stay on, live monitoring
-cannot work on that Mac and `tripwire check` remains.
+a bare command-line tool is reported unreliable on some macOS versions (see
+the research notes below); on macOS 26.6.2 (25G83) it worked and stayed on.
+If the switch does not stay on, live monitoring cannot work on that Mac and
+`tripwire check` remains.
 
 **Privacy.** eslogger sees every open on the Mac, by every user. That
 stream passes only through the root-only FIFO and the filter's memory and
@@ -303,10 +355,14 @@ in `/Library/Logs/honeyjar/` is created by launchd and capped at 256 KiB by
 the filter, which never reads it; `monitor status` reads its last 8 KiB to
 spot a Full Disk Access refusal, if launchd made it readable.
 
-**Overhead.** **Unverified**: no measurement exists yet on a real Mac.
-eslogger serialises every open on the system to JSON, and the filter does
-a substring test per line, so cost scales with how many files the Mac opens
-(builds, indexing and browsers open many). If the filter falls behind, the
+**Overhead.** Measured on one Mac (macOS 26.6.2, normal desktop use,
+`top -l 2`): about 22,500 events in roughly two minutes (about 190 a
+second); eslogger about 0.1% CPU and 4.5 MB of memory; the filter
+(`/usr/bin/python3`, shown as "Python") about 0.0% CPU and 12 MB. That is
+one machine and one sample. eslogger serialises every open on the system
+to JSON, and the filter does a substring test per line, so cost scales
+with how many files the Mac opens (builds, indexing and browsers open
+many). If the filter falls behind, the
 FIFO fills and eslogger blocks; Endpoint Security then drops events for
 eslogger (the header's `global_seq_num` note), which honeyjar does not
 detect. To see the cost on your Mac after installing:
@@ -332,24 +388,32 @@ honeyjar tripwire monitor status   # "N events read" grows with the stream
   ways it chooses; see the threat model below.
 - One user: the daemons are installed for the user who ran `install`.
 
-**Not yet tried on a real Mac.** The tests use synthetic eslogger output
-and never run eslogger, sudo or launchd, so these are unverified until the
-steps are run on a Mac:
+**Tried on a real Mac.** The tests use synthetic eslogger output and
+never run eslogger, sudo or launchd. On macOS 26.6.2 (25G83), running the
+printed steps by hand showed:
 
-- that `/usr/bin/eslogger` can be given Full Disk Access and keeps it
-  (reported unreliable for bare command-line tools on some versions);
-- the exact JSON eslogger prints on macOS 26 (field names follow Apple's
-  header and a third-party model; `time` format and `signing_id` for
-  unsigned code are guesses the parser tolerates);
-- launchd opening a FIFO as eslogger's `StandardOutPath` (the filter keeps
-  the FIFO open, so the open should not block);
-- Apple's `/usr/bin/python3` (a Command Line Tools shim) starting under
-  launchd as root;
+- `/usr/bin/eslogger` can be given Full Disk Access, keeps it, and
+  connects (`monitor status`: "granted: events are arriving");
+- launchd opens the FIFO as eslogger's `StandardOutPath`, and Apple's
+  `/usr/bin/python3` runs the filter under launchd as root;
+- two `cat ~/.config/release-bot/token` reads raised the filter's decoy
+  count from 0 to 2;
+- the cost under [Overhead](#macos-tripwire-monitor-endpoint-security-live)
+  above;
+- the first agent, run from a checkout's `.venv` in `~/Desktop`, could not
+  start (exit 126). That led to the tool-install requirement above.
+
+Still unverified:
+
+- the agent's alerts end to end with the tool install, and so the exact
+  JSON eslogger prints on macOS 26 (field names follow Apple's header and a
+  third-party model; `time` format and `signing_id` for unsigned code are
+  guesses the parser tolerates);
 - the owner and mode launchd gives `eslogger.log`, and the wording of
-  eslogger's errors;
-- CPU and event volume.
-- Benign readers are matched by signing ID; the list and its rules are in
-  [False alarms](#false-alarms).
+  eslogger's errors.
+
+Benign readers are matched by signing ID; the list and its rules are in
+[False alarms](#false-alarms).
 
 ### macOS live monitoring: research notes on `eslogger`
 
@@ -431,9 +495,11 @@ and file, and any filtering happens after it. A native client would avoid
 that, but needs the `com.apple.developer.endpoint-security.client`
 entitlement, which Apple grants per developer, and a signed binary.
 
-**Event volume and CPU cost.** **Unverified.** Apple publishes no figures
-for `eslogger`. Third-party notes call `open` "noisy" and speak of
-"thousands per minute" on a normal Mac (not measured here). Clients that fall
+**Event volume and CPU cost.** Apple publishes no figures for `eslogger`.
+Third-party notes call `open` "noisy" and speak of "thousands per minute"
+on a normal Mac. One measurement here (macOS 26.6.2, normal desktop use,
+all six events): about 190 a second, with eslogger at about 0.1% CPU; see
+[Overhead](#macos-tripwire-monitor-endpoint-security-live). Clients that fall
 behind lose events: `global_seq_num` jumps when the kernel drops events for
 a client [H]. To measure on your own Mac (it prints counts, not content):
 
@@ -465,8 +531,9 @@ top -l 2 -stats pid,command,cpu -o cpu | grep eslogger
   `eslogger` prints on standard error is **unverified**.
 - Granting it: System Settings > Privacy & Security > Full Disk Access, add
   `/usr/bin/eslogger` (press Cmd-Shift-G in the file dialog to type the
-  path) [M]. There is no API to request it [F]. **Unverified, and a known
-  risk:** developers report that a bare command-line tool cannot be selected,
+  path) [M]. There is no API to request it [F]. It worked and stayed on
+  under macOS 26.6.2 (25G83) here. **A known risk elsewhere:** developers
+  report that a bare command-line tool cannot be selected,
   or that its switch flips back off, on some macOS 15 and 26 releases
   (26.2 named), and Apple DTS calls an app bundle the supported way
   [F 804548]. If the grant does not stick on your Mac, live monitoring
