@@ -777,6 +777,12 @@ def test_status_without_decoys_hides_the_real_home(sandbox_home: Path) -> None:
     assert str(sandbox_home) not in result.output
 
 
+def test_status_without_decoys_says_how_to_plant(home: Path) -> None:
+    result = _cli("tripwire", "status", "--home", str(home))
+    assert result.exit_code == 0
+    assert "No decoys planted. Plant some with `honeyjar tripwire plant`." in _plain(result)
+
+
 def test_service_unit(home: Path) -> None:
     printed = _plain(_cli("tripwire", "service", "--home", str(home)))
     assert "tripwire watch --home" in printed

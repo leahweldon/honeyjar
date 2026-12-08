@@ -83,7 +83,7 @@ def render_status(
     detection: str,
 ) -> None:
     if not decoys:
-        console.print("No decoys planted. Plan some with `honeyjar tripwire plant`.")
+        console.print("No decoys planted. Plant some with `honeyjar tripwire plant`.")
     else:
         table = _table("ID", "Planted (UTC)", "Detection", "State")
         for decoy in decoys:
