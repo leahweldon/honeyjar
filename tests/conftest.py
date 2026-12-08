@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from honeyjar import keychain, migrations
+from honeyjar.tripwire import monitor
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 FAKE_HOME_SRC = FIXTURES_DIR / "fake_home"
@@ -54,6 +55,8 @@ def sandbox_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.M
     monkeypatch.setenv("HOME", str(sandbox))
     monkeypatch.setenv("USERPROFILE", str(sandbox))
     monkeypatch.delenv("HONEYJAR_HOME", raising=False)
+    for name in ("UV_TOOL_BIN_DIR", "PIPX_BIN_DIR", "XDG_BIN_HOME"):  # where tools are found
+        monkeypatch.delenv(name, raising=False)
     return sandbox
 
 
@@ -142,3 +145,25 @@ def notifications(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     monkeypatch.setattr("honeyjar.tripwire.alerts.run_notifier", sent.append)
     monkeypatch.setattr("honeyjar.tripwire.alerts.notify_send", lambda: "/usr/bin/notify-send")
     return sent
+
+
+@pytest.fixture(autouse=True)
+def no_launchctl_or_ps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests never ask launchd or ps about real processes; tests that need answers fake them."""
+
+    def refuse(*args: object, **_kwargs: object) -> None:
+        raise AssertionError(f"real launchctl or ps called in a test: {args}")
+
+    monkeypatch.setattr("honeyjar.tripwire.monitor.launchctl_print", refuse)
+    monkeypatch.setattr("honeyjar.tripwire.eslog.parent_exe", refuse)
+
+
+@pytest.fixture(autouse=True)
+def no_system_library(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Point the monitor's root-side paths at an empty temp folder, never /Library."""
+    empty = tmp_path_factory.mktemp("no_library")
+    layout = monitor.Layout(root=empty / "honeyjar", daemons=empty / "LaunchDaemons",
+                            logs=empty / "Logs")  # fmt: skip
+    monkeypatch.setattr(monitor, "LAYOUT", layout)

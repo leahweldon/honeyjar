@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from rich import box
 from rich.console import Console
@@ -17,14 +18,25 @@ from honeyjar.tripwire.decoys import PlannedDecoy
 from honeyjar.tripwire.registry import Decoy
 
 RECENT_ALERTS = 10
-BACKENDS = {"inotify": "inotify (live events)", "atime": "access times", "fake": "test events"}
+BACKENDS = {
+    "inotify": "inotify (live events)",
+    "endpoint-security": "Endpoint Security (live events, eslogger)",
+    "atime": "access times",
+    "fake": "test events",
+}
+#: Backends that see each access as it happens, as named after the event.
+LIVE = {"inotify": "inotify", "endpoint-security": "Endpoint Security"}
 EVENTS = {
-    "open": "opened (inotify)",
-    "read": "read (inotify)",
+    "open": "opened",
+    "read": "read",
+    "write": "opened for writing",
+    "copied": "copied",
+    "linked": "hard-linked",
     "atime": "read since the last check (access time)",
     "missing": "deleted",
     "moved": "moved or renamed",
 }
+ACCESSES = frozenset({"open", "read", "write", "copied", "linked"})
 SERVICE_NAME = "honeyjar-tripwire.service"
 
 
@@ -83,7 +95,7 @@ def render_status(
     detection: str,
 ) -> None:
     if not decoys:
-        console.print("No decoys planted. Plan some with `honeyjar tripwire plant`.")
+        console.print("No decoys planted. Plant some with `honeyjar tripwire plant`.")
     else:
         table = _table("ID", "Planted (UTC)", "Detection", "State")
         for decoy in decoys:
@@ -107,16 +119,32 @@ def render_status(
                            "(see the alert log)", style="dim"))  # fmt: skip
 
 
+def process_text(process: dict[str, Any]) -> str:
+    """``name pid N (exe)``, plus signing and parent details when the backend has them."""
+    text = f"{process['name']} pid {process['pid']}"
+    if process.get("exe"):
+        text += f" ({process['exe']})"
+    if "signing_id" in process:
+        text += f", signing ID {process['signing_id'] or 'unsigned'}"
+        if process.get("team_id"):
+            text += f", team {process['team_id']}"
+    if process.get("ppid") is not None:
+        text += f", parent pid {process['ppid']}"
+        if process.get("parent_exe"):
+            text += f" ({process['parent_exe']})"
+    if process.get("responsible_pid") not in (None, process["pid"], process.get("ppid")):
+        text += f", responsible pid {process['responsible_pid']}"
+    return text
+
+
 def alert_line(alert: Alert) -> str:
     when = alert.time.replace("T", " ").rstrip("Z")
-    process = ""
-    if alert.process:
-        process = f", {alert.process['name']} pid {alert.process['pid']}"
-        if alert.process.get("exe"):
-            process += f" ({alert.process['exe']})"
+    process = f", {process_text(alert.process)}" if alert.process else ""
     test = " [test]" if alert.test else ""
     ignored = f" (ignored: {alert.ignored})" if alert.ignored else ""
     event = EVENTS.get(alert.event, alert.event)
+    if alert.event in ACCESSES and alert.backend in LIVE:
+        event += f" ({LIVE[alert.backend]})"
     return f"{when} UTC  {alert.decoy} {event}{process}{test}{ignored}"
 
 

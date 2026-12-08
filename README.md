@@ -567,15 +567,21 @@ and rotate them.
   `--apply` asks per decoy, existing files are backed up encrypted, and
   `tripwire remove --apply` restores them.
 - **Detection:** on Linux, `tripwire watch` gets live inotify events (also as
-  a systemd user service). On macOS, `tripwire check` compares access times
-  against values it sets, and reports reads since the last check; run it
-  regularly (it exits 1 on a read). The AWS and npm decoys share a file with
-  real settings, so they are bait rather than watched; put a
+  a systemd user service). On macOS, `tripwire monitor` gives live alerts
+  that name the reading process, through Apple's `eslogger` (Endpoint
+  Security); it needs two small root daemons, which you install yourself
+  from the printed steps, and Full Disk Access for `/usr/bin/eslogger`.
+  Without it, `tripwire check` compares access times against values it
+  sets and reports reads since the last check; run it regularly (it exits
+  1 on a read). The AWS and npm decoys share a file with real settings, so
+  they are bait rather than watched; put a
   [canarytokens.org](https://canarytokens.org) AWS key there with
   `--canary-aws` to be emailed when it is used.
 - **Alerts:** a desktop notification plus an append-only log in
-  `~/.honeyjar/tripwire/alerts.log`. Known indexers, backup tools and
-  editors are logged but not alerted when the process is known.
+  `~/.honeyjar/tripwire/alerts.log`. On macOS the alert names the process's
+  path, pid, code-signing ID (or "unsigned") and parent. Known indexers
+  and backup tools are logged but not alerted: on macOS by Apple signing ID,
+  on Linux by process name.
 - **honeyjar never trips its own wires:** `scan`, `harden` and `report` skip
   decoys without opening them.
 
@@ -646,6 +652,47 @@ $ honeyjar tripwire remove --home fake_home --apply
   removed dotenv:~/projects/legacy-billing-api/.env
 ```
 
+Live monitoring on macOS. Its launchd agent runs honeyjar installed as a
+tool, never a checkout: launchd may not start programs in `~/Desktop`,
+`~/Documents` or `~/Downloads` (they fail with exit 126), and `install`
+stops with these instructions until there is one:
+
+```sh
+uv tool install .                            # from your checkout (or: pipx install .), not --editable
+honeyjar tripwire monitor install            # dry run: your files, root files, numbered steps
+honeyjar tripwire monitor install --apply    # write your files, then run the printed steps
+honeyjar tripwire monitor status             # daemons, agent, Full Disk Access, decoy list
+honeyjar tripwire monitor uninstall --apply  # remove your files; prints the root steps
+```
+
+`eslogger` runs as its own root daemon and streams every file open on the
+Mac into a root-only pipe. A second root daemon, one standard-library
+Python file run by Apple's `/usr/bin/python3`, keeps only the lines that
+name a decoy, in a log only you can read. It never opens a decoy and
+parses nothing. Your agent parses those lines, skips benign readers and
+alerts. honeyjar never runs `sudo` or `launchctl` itself. `monitor status`
+explains launchd's exit codes in plain words and shows how old the
+filter's counts are.
+
+Live monitoring works on macOS 26.6.2: a `cat` of the token decoy raised a
+notification within about a second, naming the process, its signing ID
+and its parent shell.
+
+<img alt="Three macOS notifications titled 'honeyjar: decoy credential touched', each saying token-file:~/.config/release-bot/token was read by cat, with its pid and the signing ID com.apple.cat, and 'Rotate your real credentials.'" src="docs/images/tripwire-notification.png" width="420">
+
+- **No lost alerts:** reads made while the agent was stopped are alerted
+  when it starts, from the filter's log.
+- **Background activity:** installing shows a macOS notice like "App
+  Background Activity: honeyjar can run in the background". That is the
+  launchd jobs, and it is expected; switching honeyjar off in System
+  Settings > General > Login Items & Extensions stops live monitoring.
+- **Cost:** during normal desktop use, about 190 events a second, with
+  eslogger at about 0.1% CPU and 4.5 MB and the filter at about 0.0% CPU
+  and 12 MB.
+
+The design, permissions, privacy, overhead, and what is still unverified
+are in [docs/tripwire.md](docs/tripwire.md#macos-tripwire-monitor-endpoint-security-live).
+
 `tripwire test` runs a harmless simulated worm: a child Python process that
 reads the watched decoys and prints only counts (no network, no writes),
 then checks that exactly one alert fired per decoy. How detection works on
@@ -686,11 +733,12 @@ must ignore a user-level cutoff, use `exclude-newer = false`.
 
 ## Plan
 
-1. **Foundations:** CLI skeleton, fixtures, redaction, CI, docs.
+1. **Foundations:** CLI skeleton, fixtures, redaction, CI, docs. *(done)*
 2. **Scan:** detectors for each credential location, redacted findings. *(done)*
 3. **Report:** scoring, snapshots, before/after, HTML and Markdown output. *(done)*
 4. **Harden:** permissions, package-manager settings and shell history with dry run, encrypted backups and undo; the vault, `exec`, and migrations of plaintext tokens into the OS keychain. *(done)*
 5. **Tripwire:** decoy credentials with local read alerts: inotify on Linux, access-time checks on macOS, bring-your-own canary tokens. *(done)*
+   - **5b. macOS live monitoring:** Endpoint Security through `eslogger`, with the reading process identified. *(done: works on macOS 26.6.2)*
 
 ## Development
 

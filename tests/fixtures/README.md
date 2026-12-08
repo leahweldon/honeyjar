@@ -27,3 +27,11 @@ and risk level `honeyjar scan` must report, plus `identifiers`: `FAKE-` values
 that are not secrets (AWS access key IDs, the SSH public key). When
 you add or change a fixture secret, update the manifest; the fixture tests fail
 otherwise.
+
+`eslogger/events.jsonl` is synthetic `eslogger` output (JSON Lines) for the
+macOS monitor tests, modelled on Apple's `es_message_t` header. It is not a
+capture from a real Mac. `@HOME@` stands for the test's home directory. It
+covers decoy reads, other paths, a near-miss path (`token.lock`), a Spotlight
+read, clone, copyfile, link, a write-only open, a rename under
+`/System/Volumes/Data`, an unlink, a truncated path, an exec, a line with
+escaped slashes and a malformed (cut-off) line.

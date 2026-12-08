@@ -39,6 +39,21 @@ promises:
   treated the same way. `tripwire test` runs a child process that only reads
   the decoys and prints counts; it has no network code and writes nothing.
 
+- **The root side of live monitoring stays minimal.** `tripwire monitor`
+  (macOS) never runs `sudo` or `launchctl`; it prints the steps and you run
+  them. As root, only Apple's `/usr/bin/eslogger` and one filter file run.
+  The filter is a single standard-library Python file, root-owned (0644),
+  run by Apple's `/usr/bin/python3` with `-I -S -B`. It reads only the
+  root-only FIFO eslogger writes to and a root-only (0600) list of decoy
+  paths, refuses either if it is a symlink, not owned by root or writable by
+  others, never opens a decoy or any other file an event names, and does
+  not parse events: it keeps a line only if the line contains a decoy path.
+  It writes only into its own root-owned folder, to a log owned by you
+  (0600). The system-wide event stream goes through the FIFO, not a file. Full Disk
+  Access is granted to `/usr/bin/eslogger` alone, not to Python, a shell
+  or honeyjar. Tests check that the filter opens no decoy, imports only the
+  standard library and parses as Python 3.9.
+
 A breach of any of these promises is a security bug.
 
 ## Fingerprint key
@@ -102,6 +117,16 @@ access control. While your keyring is unlocked, any process running as you
 can read every item, for example with `secret-tool lookup`. The vault still
 keeps secrets out of files that malware harvests, but against code running
 as you it does not stop a targeted read.
+
+**Live monitoring (macOS).** What the root side can and cannot do is
+listed above. Two caveats: the staged copies in
+`~/.honeyjar/tripwire/monitor/` belong to you until the printed `sudo
+install` commands copy them, so code running as you could change them
+first (compare the SHA-256 that `monitor install` prints; `monitor status`
+compares the installed files with what honeyjar would install). And the
+filter trusts eslogger's output only to the extent of copying matching
+lines to you: the parsing that follows runs unprivileged. See
+[docs/tripwire.md](docs/tripwire.md#macos-tripwire-monitor-endpoint-security-live).
 
 **exec.** The command run by `honeyjar exec`, and everything it starts
 (install scripts, plugins, subprocesses), sees the variable. Other processes
