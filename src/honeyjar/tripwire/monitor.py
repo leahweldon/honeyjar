@@ -420,14 +420,61 @@ def parse_launchctl(text: str) -> dict[str, str]:
     return found
 
 
-def _job(name: str, info: dict[str, str] | None, fix: str) -> Check:
+#: What a launchd job's last exit code usually means.
+EXIT_CODES = {
+    1: "the program failed; its log says why",
+    2: "honeyjar stopped with an error (for example, a missing setup step); its log says why",
+    64: "it was started with wrong arguments (EX_USAGE)",
+    77: "permission denied (EX_NOPERM)",
+    78: "launchd could not set the job up, often a missing or unreadable file (EX_CONFIG)",
+    126: "launchd found the program but was not allowed to run it. For a program in "
+    "~/Desktop, ~/Documents or ~/Downloads, macOS privacy protection blocks it",
+    127: "launchd could not find the program",
+}
+
+
+def explain_exit(value: str) -> str:
+    """``launchctl print``'s last exit code in plain words, if it is a known one."""
+    match = re.match(r"-?\d+", value.strip())
+    if match is None:
+        return value
+    code = int(match.group())
+    meaning = EXIT_CODES.get(code)
+    return f"{code}: {meaning}" if meaning else value
+
+
+def _job(name: str, info: dict[str, str] | None, fix: str, log: str | None = None) -> Check:
     if info is None:
         return Check(name, False, "not loaded", fix)
     state = info.get("state", "unknown")
+    running = state == "running"
     detail = f"{state}, pid {info['pid']}" if "pid" in info else state
-    if "last exit code" in info:
-        detail += f", last exit {info['last exit code']}"
-    return Check(name, state == "running", detail, None if state == "running" else fix)
+    exited = info.get("last exit code", "")
+    if exited and not exited.startswith("("):  # "(never exited)"
+        detail += f", last exit {explain_exit(exited)}"
+    if "last terminating signal" in info:
+        detail += f", last stopped by {info['last terminating signal']}"
+    if not running and log:
+        fix = f"{fix} (log: {log})"
+    return Check(name, running, detail, None if running else fix)
+
+
+def _agent_program(home: Path, real_home: Path, reload: str) -> Check | None:
+    """A problem with the program the installed agent runs, or None if it looks fine."""
+    try:
+        arguments = plistlib.loads(agent_path(home).read_bytes()).get("ProgramArguments")
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return None
+    if not isinstance(arguments, list) or not arguments or not isinstance(arguments[0], str):
+        return None
+    program = Path(arguments[0])
+    if not program.is_file():
+        problem: str | None = f"{PathView(real_home, real_home).show(program)} does not exist"
+    else:
+        problem = tool_problem(program, real_home)
+    if problem is None:
+        return None
+    return Check("notification agent program", False, problem, f"{TOOL_INSTALL} Then {reload}")
 
 
 def _installed(name: str, path: Path, expected: bytes | None, fix: str, owner: int) -> Check:
@@ -457,6 +504,10 @@ def _tail(path: Path, size: int = 8192) -> str | None:
         return None
 
 
+def _count(value: Any) -> str:
+    return f"{value:,}" if isinstance(value, int) else "0"
+
+
 def _age(text: Any, now: datetime) -> float | None:
     if not isinstance(text, str):
         return None
@@ -465,6 +516,16 @@ def _age(text: Any, now: datetime) -> float | None:
     except ValueError:
         return None
     return (now - then).total_seconds()
+
+
+def ago(seconds: float) -> str:
+    """``4s ago``, ``12 min ago``, ``3 h ago``."""
+    seconds = max(int(seconds), 0)
+    if seconds < 120:
+        return f"{seconds}s ago"
+    if seconds < 2 * 3600:
+        return f"{seconds // 60} min ago"
+    return f"{seconds // 3600} h ago"
 
 
 def check_status(
@@ -477,10 +538,15 @@ def check_status(
     now: datetime | None = None,
     shell: Callable[[Path], str] = _q,
     owner: int = 0,
+    real_home: Path | None = None,
 ) -> list[Check]:
     """Everything ``monitor status`` reports, without root."""
     show = launchctl or launchctl_print
     now = now or datetime.now(UTC)
+    real_home = real_home or Path.home().resolve()
+    agent = shell(agent_path(home))
+    reload_agent = (f"reload the agent: {LAUNCHCTL} bootout {GUI}/{AGENT_LABEL}; "
+                    f"{LAUNCHCTL} bootstrap {GUI} {agent}")  # fmt: skip
     reinstall = "run `honeyjar tripwire monitor install --apply` and the steps it prints"
     checks = [
         _installed("filter script", layout.script, filter_script(), reinstall, owner),
@@ -489,12 +555,17 @@ def check_status(
         _installed("filter daemon file", layout.plist(FILTER_LABEL),
                    filter_plist(layout, uid, gid), reinstall, owner),
         _job("eslogger daemon", show(f"system/{ESLOGGER_LABEL}"),
-             f"sudo {LAUNCHCTL} bootstrap system {_q(layout.plist(ESLOGGER_LABEL))}"),
+             f"sudo {LAUNCHCTL} bootstrap system {_q(layout.plist(ESLOGGER_LABEL))}",
+             str(layout.eslogger_log)),
         _job("filter daemon", show(f"system/{FILTER_LABEL}"),
-             f"sudo {LAUNCHCTL} bootstrap system {_q(layout.plist(FILTER_LABEL))}"),
+             f"sudo {LAUNCHCTL} bootstrap system {_q(layout.plist(FILTER_LABEL))}",
+             str(layout.filter_log)),
         _job("notification agent", show(f"gui/{uid}/{AGENT_LABEL}"),
-             f"{LAUNCHCTL} bootstrap {GUI} {shell(agent_path(home))}"),
+             f"{LAUNCHCTL} bootstrap {GUI} {agent}", shell(home / STAGING / "agent.log")),
     ]  # fmt: skip
+    program = _agent_program(home, real_home, reload_agent)
+    if program is not None:
+        checks.append(program)
     heartbeat: dict[str, Any] = {}
     with contextlib.suppress(OSError, ValueError):
         loaded = json.loads((layout.events / esfilter.STATUS).read_text(encoding="utf-8"))
@@ -504,14 +575,16 @@ def check_status(
         checks.append(Check("filter heartbeat", False, "no status from the filter yet",
                             f"see {layout.filter_log}"))  # fmt: skip
     elif age > STALE:
-        checks.append(Check("filter heartbeat", False, f"last update {int(age)} s ago",
+        checks.append(Check("filter heartbeat", False, f"updated {ago(age)}",
                             "the filter daemon is not running"))  # fmt: skip
     elif heartbeat.get("problem"):
         checks.append(Check("filter heartbeat", False, str(heartbeat["problem"]), reinstall))
     else:
         checks.append(Check("filter heartbeat", True,
-                            f"{heartbeat.get('lines', 0)} events read, "
-                            f"{heartbeat.get('matched', 0)} about decoys"))  # fmt: skip
+                            f"{_count(heartbeat.get('lines'))} events read, "
+                            f"{_count(heartbeat.get('matched'))} about decoys, updated {ago(age)} "
+                            f"(every {int(esfilter.HEARTBEAT)}s, and within "
+                            f"{int(esfilter.MATCH_BEAT)}s of a decoy event)"))  # fmt: skip
     checks.append(_full_disk_access(layout, heartbeat, age, now))
     expected = hashlib.sha256(path_list(watched_files(home))).hexdigest()
     count = len(watched_files(home))

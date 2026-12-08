@@ -872,6 +872,10 @@ def test_status_all_good(planted: Path, layout: monitor.Layout) -> None:
     checks = _status(planted, layout)
     assert {name: c.ok for name, c in checks.items()} == dict.fromkeys(checks, True)
     assert checks["decoy list"].detail == "2 watched decoy(s), up to date"
+    assert checks["filter heartbeat"].detail == (
+        "5,000 events read, 0 about decoys, updated 30s ago (every 30s, and within 1s of a "
+        "decoy event)"
+    )
     assert checks["Full Disk Access for /usr/bin/eslogger"].detail == "granted: events are arriving"
 
 
@@ -907,13 +911,87 @@ def test_status_problems(planted: Path, layout: monitor.Layout) -> None:
     checks = _status(planted, layout, {"honeyjar.tripwire.esfilter": stopped})
     assert checks["filter script"].detail == "differs from what this honeyjar version installs"
     assert "only root can change" in checks["filter daemon file"].detail
-    assert checks["filter daemon"].detail == "not running, last exit 78: EX_CONFIG"
-    assert checks["filter heartbeat"].detail == "last update 630 s ago"
+    assert checks["filter daemon"].detail == (
+        "not running, last exit 78: launchd could not set the job up, often a missing or "
+        "unreadable file (EX_CONFIG)"
+    )
+    assert checks["filter daemon"].fix == (
+        f"sudo /bin/launchctl bootstrap system {layout.plist(monitor.FILTER_LABEL)} "
+        f"(log: {layout.filter_log})"
+    )
+    assert checks["filter heartbeat"].detail == "updated 10 min ago"
     _heartbeat(planted, layout, problem="path list: bad", paths_sha256="0" * 64)
     checks = _status(planted, layout)
     assert checks["filter heartbeat"].detail == "path list: bad"
     assert checks["decoy list"].detail == "the filter's copy is out of date"
     assert "step it prints" in (checks["decoy list"].fix or "")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("126", "126: launchd found the program but was not allowed to run it. For a program "
+                "in ~/Desktop, ~/Documents or ~/Downloads, macOS privacy protection blocks it"),
+        ("127: something", "127: launchd could not find the program"),
+        ("300", "300"),
+        ("(never exited)", "(never exited)"),
+    ],
+)  # fmt: skip
+def test_explain_exit(value: str, expected: str) -> None:
+    assert monitor.explain_exit(value) == expected
+
+
+def test_job_detail() -> None:
+    fresh = monitor._job("x", {"state": "running", "pid": "5", "last exit code": "(never exited)"},
+                         "fix")  # fmt: skip
+    assert (fresh.ok, fresh.detail, fresh.fix) == (True, "running, pid 5", None)
+    killed = monitor._job("x", {"state": "spawn scheduled", "last exit code": "1",
+                                "last terminating signal": "Killed: 9"}, "fix")  # fmt: skip
+    assert killed.detail == ("spawn scheduled, last exit 1: the program failed; its log says why, "
+                             "last stopped by Killed: 9")  # fmt: skip
+    assert killed.fix == "fix"
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [(-3, "0s ago"), (4.7, "4s ago"), (119, "119s ago"), (630, "10 min ago"), (7300, "2 h ago")],
+)
+def test_ago(seconds: float, expected: str) -> None:
+    assert monitor.ago(seconds) == expected
+
+
+def test_status_explains_a_blocked_agent(
+    planted: Path, layout: monitor.Layout, sandbox_home: Path
+) -> None:
+    _install_root_side(planted, layout)
+    _heartbeat(planted, layout)
+    blocked = _tool(sandbox_home / "Desktop/honeyjar/.venv/bin", sandbox_home / "py")
+    agent = monitor.agent_path(planted)
+    agent.parent.mkdir(parents=True)
+    agent.write_bytes(monitor.agent_plist(str(blocked), planted, planted))
+    spawn = {"state": "spawn scheduled", "last exit code": "126"}
+    checks = _status(planted, layout, {"honeyjar.tripwire.monitor": spawn})
+    assert "macOS privacy protection blocks it" in checks["notification agent"].detail
+    assert (checks["notification agent"].fix or "").endswith(
+        f"(log: {planted / monitor.STAGING / 'agent.log'})"
+    )
+    program = checks["notification agent program"]
+    assert program.ok is False
+    assert program.detail == (
+        "~/Desktop/honeyjar/.venv/bin/honeyjar is in ~/Desktop, which macOS privacy protection "
+        "blocks for launchd jobs"
+    )
+    assert "uv tool install ." in (program.fix or "")
+    assert "launchctl bootout gui/" in (program.fix or "")
+    agent.write_bytes(monitor.agent_plist(str(sandbox_home / "gone/honeyjar"), planted, planted))
+    assert _status(planted, layout)["notification agent program"].detail == (
+        "~/gone/honeyjar does not exist"
+    )
+    agent.write_bytes(monitor.agent_plist(
+        str(sandbox_home / ".local/bin/honeyjar"), planted, planted))  # fmt: skip
+    assert "notification agent program" not in _status(planted, layout)
+    agent.write_bytes(b"not a plist")
+    assert "notification agent program" not in _status(planted, layout)
 
 
 def test_status_without_decoys(fake_home: Path, layout: monitor.Layout) -> None:
