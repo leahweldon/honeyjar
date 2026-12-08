@@ -29,12 +29,14 @@ import shlex
 import stat
 import subprocess
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
+from honeyjar.models import PathView
 from honeyjar.tripwire import esfilter
 from honeyjar.tripwire.eslog import SUBSCRIBED, EsloggerSource, LogTail
 from honeyjar.tripwire.registry import TRIPWIRE_DIR, Registry
@@ -175,6 +177,109 @@ def agent_plist(executable: str, home: Path, home_arg: Path | None) -> bytes:
     })  # fmt: skip
 
 
+# --- the agent's honeyjar ------------------------------------------------------------------
+
+#: Folders macOS privacy protection (TCC) keeps launchd jobs out of: a program
+#: there fails to start with exit code 126.
+PROTECTED = ("Desktop", "Documents", "Downloads")
+TOOL_ENV = ("UV_TOOL_BIN_DIR", "PIPX_BIN_DIR", "XDG_BIN_HOME")
+TOOL_INSTALL = (
+    "Install honeyjar as a tool, outside ~/Desktop, ~/Documents and ~/Downloads: from your "
+    "checkout run `uv tool install .` (or `pipx install .`), not --editable. Check that "
+    "`~/.local/bin/honeyjar --version` works, then run "
+    "`honeyjar tripwire monitor install --apply` again."
+)
+
+
+def protected_folder(path: Path | str, real_home: Path) -> str | None:
+    """``~/Desktop`` (or Documents, Downloads) if ``path`` resolves inside one."""
+    resolved = Path(os.path.realpath(path))
+    for name in PROTECTED:
+        folder = Path(os.path.realpath(real_home / name))
+        if resolved == folder or folder in resolved.parents:
+            return f"~/{name}"
+    return None
+
+
+def tool_dirs(real_home: Path, env: Mapping[str, str]) -> list[Path]:
+    """Where uv and pipx put tool commands: their settings, then ``~/.local/bin``."""
+    found: list[Path] = []
+    for folder in [*(Path(env[k]) for k in TOOL_ENV if env.get(k)), real_home / ".local/bin"]:
+        if folder.is_absolute() and folder not in found:
+            found.append(folder)
+    return found
+
+
+def _interpreter(script: Path) -> Path | None:
+    with contextlib.suppress(OSError):
+        with script.open("rb") as handle:
+            first = handle.readline(4096)
+        if first.startswith(b"#!"):
+            words = first[2:].strip().split()
+            if words:
+                return Path(os.fsdecode(words[0]))
+    return None
+
+
+def _editable_source(venv: Path) -> str | None:
+    """The source folder of an editable honeyjar install in ``venv``, if it is one."""
+    for record in venv.glob("lib/python*/site-packages/honeyjar-*.dist-info/direct_url.json"):
+        with contextlib.suppress(OSError, ValueError):
+            data = json.loads(record.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("dir_info"), dict):
+                continue
+            url = data.get("url")
+            if data["dir_info"].get("editable") and isinstance(url, str):
+                parsed = urlparse(url)
+                if parsed.scheme == "file":
+                    return unquote(parsed.path)
+    return None
+
+
+def tool_problem(script: Path, real_home: Path) -> str | None:
+    """Why launchd cannot (or should not) run this honeyjar, or None if it can."""
+    shown = PathView(real_home, real_home).show(script)
+    where = protected_folder(script, real_home)
+    if where:
+        return f"{shown} is in {where}, which macOS privacy protection blocks for launchd jobs"
+    interpreter = _interpreter(script)
+    if interpreter is None:
+        return None
+    where = protected_folder(interpreter, real_home)
+    if where:
+        return f"{shown} runs Python from {where}, which launchd jobs cannot use"
+    venv = interpreter.parent.parent
+    if (venv.parent / "pyproject.toml").exists():
+        return f"{shown} runs from a project's virtual environment, not a tool install"
+    source = _editable_source(venv)
+    if source and protected_folder(source, real_home):
+        return f"{shown} is an editable install from {protected_folder(source, real_home)}"
+    return None
+
+
+@dataclass(frozen=True)
+class Tool:
+    path: Path | None
+    problem: str | None
+
+
+def find_tool(real_home: Path, env: Mapping[str, str]) -> Tool:
+    """The honeyjar command the launchd agent should run: an installed tool launchd can start."""
+    problems = []
+    for folder in tool_dirs(real_home, env):
+        candidate = folder / "honeyjar"
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        problem = tool_problem(candidate, real_home)
+        if problem is None:
+            return Tool(candidate, None)
+        problems.append(problem)
+    if problems:
+        return Tool(None, problems[0])
+    places = ", ".join(PathView(real_home, real_home).show(f) for f in tool_dirs(real_home, env))
+    return Tool(None, f"honeyjar is not installed as a tool (looked in {places})")
+
+
 # --- install and uninstall ---------------------------------------------------------------
 
 
@@ -239,12 +344,15 @@ def plan_install(
         Step("Install the two launch daemons",
              f"{install} -m 644 {shell(names[2])} {_q(layout.plist(FILTER_LABEL))} && "
              f"{install} -m 644 {shell(names[3])} {_q(layout.plist(ESLOGGER_LABEL))}"),
-        Step("Start the filter",
+        Step("Start the filter (restarts it if it is running)",
+             f"sudo {LAUNCHCTL} bootout system/{FILTER_LABEL} 2>/dev/null; "
              f"sudo {LAUNCHCTL} bootstrap system {_q(layout.plist(FILTER_LABEL))}"),
         Step(f"Give {ESLOGGER} Full Disk Access. {FDA_GRANT}"),
-        Step("Start eslogger",
+        Step("Start eslogger (restarts it if it is running)",
+             f"sudo {LAUNCHCTL} bootout system/{ESLOGGER_LABEL} 2>/dev/null; "
              f"sudo {LAUNCHCTL} bootstrap system {_q(layout.plist(ESLOGGER_LABEL))}"),
-        Step("Start the notification agent (as you, no sudo)",
+        Step("Start the notification agent (as you, no sudo; restarts it if it is running)",
+             f"{LAUNCHCTL} bootout {GUI}/{AGENT_LABEL} 2>/dev/null; "
              f"{LAUNCHCTL} bootstrap {GUI} {shell(agent)}"),
     ]  # fmt: skip
     write = {path: (data, 0o600) for path, data in staged.items()}

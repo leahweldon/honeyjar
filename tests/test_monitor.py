@@ -566,9 +566,23 @@ def _plain(result: Result) -> str:
     return Text.from_ansi(result.output).plain
 
 
+def _tool(bin_dir: Path, venv: Path, *, mode: int = 0o755) -> Path:
+    """A uv-style tool install: a script in ``bin_dir`` run by the Python in ``venv``."""
+    python = venv / "bin/python"
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_text("")
+    python.chmod(0o755)
+    script = bin_dir / "honeyjar"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(f"#!{python}\nimport honeyjar\n")
+    script.chmod(mode)
+    return script
+
+
 @pytest.fixture
-def layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> monitor.Layout:
-    """A temporary root side, on a Mac with the Command Line Tools."""
+def layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandbox_home: Path) -> monitor.Layout:
+    """A temporary root side, on a Mac with the Command Line Tools and honeyjar as a tool."""
+    _tool(sandbox_home / ".local/bin", sandbox_home / ".local/share/uv/tools/honeyjar")
     found = monitor.Layout(
         root=tmp_path / "AppSupport/honeyjar",
         daemons=tmp_path / "LaunchDaemons",
@@ -635,6 +649,12 @@ def test_install_dry_run_writes_nothing(planted: Path, layout: monitor.Layout) -
         text
     )
     assert 'launchctl bootstrap gui/"$(id -u)"' in text
+    assert (
+        'launchctl bootout gui/"$(id -u)"/honeyjar.tripwire.monitor 2>/dev/null; '
+        '/bin/launchctl bootstrap gui/"$(id -u)"'
+    ) in text
+    assert "sudo /bin/launchctl bootout system/honeyjar.tripwire.esfilter 2>/dev/null;" in text
+    assert "The notification agent runs ~/.local/bin/honeyjar." in text
     assert "Full Disk Access" in text
     assert "Watching 2 decoy file(s)." in text
     assert "Dry run: nothing was written." in text
@@ -659,7 +679,9 @@ def test_install_apply_writes_only_your_files(planted: Path, layout: monitor.Lay
         assert (stage / name).stat().st_mode & 0o777 == 0o600
     agent = monitor.agent_path(planted)
     assert agent.stat().st_mode & 0o777 == 0o644
-    assert _load(agent.read_bytes())["ProgramArguments"][-2:] == ["--home", str(planted)]
+    arguments = _load(agent.read_bytes())["ProgramArguments"]
+    assert arguments[0] == str(Path.home().resolve() / ".local/bin/honeyjar")
+    assert arguments[-2:] == ["--home", str(planted)]
     assert not layout.root.exists()  # the root side is left to the printed steps
     again = _cli("tripwire", "monitor", "install", "--home", str(planted), "--apply")
     assert again.exit_code == 0, again.output
@@ -681,6 +703,90 @@ def test_install_without_decoys_warns(fake_home: Path) -> None:
     result = _cli("tripwire", "monitor", "install", "--home", str(fake_home))
     assert result.exit_code == 0
     assert "no watched decoys yet" in result.output
+
+
+def test_find_tool(tmp_path: Path) -> None:
+    me = tmp_path / "me"
+    local = me / ".local/bin"
+    missing = monitor.find_tool(me, {})
+    assert missing == monitor.Tool(None, "honeyjar is not installed as a tool (looked in "
+                                         "~/.local/bin)")  # fmt: skip
+    env = {"UV_TOOL_BIN_DIR": str(tmp_path / "uv-bin"), "PIPX_BIN_DIR": "relative"}
+    assert monitor.tool_dirs(me, env) == [tmp_path / "uv-bin", local]
+    good = _tool(local, me / ".local/share/uv/tools/honeyjar")
+    assert monitor.find_tool(me, {}) == monitor.Tool(good, None)
+    # a broken one in an earlier folder is skipped for a good one later
+    _tool(tmp_path / "uv-bin", me / "Desktop/honeyjar/.venv")
+    assert monitor.find_tool(me, env) == monitor.Tool(good, None)
+    good.chmod(0o644)  # not executable: not a candidate
+    found = monitor.find_tool(me, env)
+    assert found.path is None
+    assert found.problem == f"{tmp_path / 'uv-bin/honeyjar'} runs Python from ~/Desktop, which " \
+        "launchd jobs cannot use"  # fmt: skip
+
+
+def test_tool_problems(tmp_path: Path) -> None:
+    me = tmp_path / "me"
+    local = me / ".local/bin"
+    # the script itself, through a symlink, in a protected folder
+    real = _tool(me / "Documents/code/.venv/bin", tmp_path / "py")
+    local.mkdir(parents=True)
+    (local / "honeyjar").symlink_to(real)
+    assert monitor.tool_problem(local / "honeyjar", me) == (
+        "~/.local/bin/honeyjar is in ~/Documents, which macOS privacy protection blocks for "
+        "launchd jobs"
+    )
+    # the project's own venv, outside protected folders
+    project = tmp_path / "src/honeyjar"
+    (project / "pyproject.toml").parent.mkdir(parents=True)
+    (project / "pyproject.toml").write_text("")
+    script = _tool(tmp_path / "bin", project / ".venv")
+    assert monitor.tool_problem(script, me) == (
+        f"{script} runs from a project's virtual environment, not a tool install"
+    )
+    # an editable tool install whose source is in a protected folder
+    venv = me / ".local/share/uv/tools/honeyjar"
+    script = _tool(tmp_path / "bin2", venv)
+    record = venv / "lib/python3.12/site-packages/honeyjar-0.1.0.dist-info/direct_url.json"
+    record.parent.mkdir(parents=True)
+    url = (me / "Downloads/a & b ♥/honeyjar").as_uri()
+    assert "%20" in url
+    assert monitor._editable_source(venv) is None  # no record yet
+    record.write_text(json.dumps({"url": url, "dir_info": {"editable": True}}))
+    assert monitor.tool_problem(script, me) == (f"{script} is an editable install from ~/Downloads")
+    record.write_text(json.dumps({"url": url, "dir_info": {"editable": True}}))
+    assert monitor._editable_source(venv) == str(me / "Downloads/a & b ♥/honeyjar")
+    others: list[object] = [
+        {"url": url, "dir_info": {}}, {"url": url, "dir_info": "x"}, [],
+        {"url": "https://example.invalid/x", "dir_info": {"editable": True}},
+    ]  # fmt: skip
+    for other in others:
+        record.write_text(json.dumps(other))
+        assert monitor.tool_problem(script, me) is None
+    # no shebang: nothing more to check
+    (tmp_path / "plain").write_text("binary")
+    assert monitor.tool_problem(tmp_path / "plain", me) is None
+
+
+@pytest.mark.usefixtures("layout")
+def test_install_needs_honeyjar_as_a_tool(planted: Path, sandbox_home: Path) -> None:
+    tool = sandbox_home / ".local/bin/honeyjar"
+    tool.unlink()
+    for args in ((), ("--apply",)):
+        result = _cli("tripwire", "monitor", "install", "--home", str(planted), *args)
+        assert result.exit_code == 2
+        text = " ".join(_plain(result).split())
+        assert "honeyjar is not installed as a tool (looked in ~/.local/bin)" in text
+        assert "uv tool install ." in text
+        assert "pipx install ." in text
+    assert not monitor.agent_path(planted).exists()
+    assert not (planted / monitor.STAGING).exists()
+    tool.symlink_to(_tool(sandbox_home / "Desktop/honeyjar/.venv/bin", sandbox_home / "py"))
+    result = _cli("tripwire", "monitor", "install", "--home", str(planted), "--apply")
+    assert result.exit_code == 2
+    assert "is in ~/Desktop, which macOS privacy protection blocks" in " ".join(
+        _plain(result).split()
+    )
 
 
 def test_monitor_needs_macos_and_command_line_tools(

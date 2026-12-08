@@ -738,7 +738,11 @@ def monitor_install(home: HomeOption = None, apply: MonitorApply = False) -> Non
                     "Line Tools: run `xcode-select --install` first")  # fmt: skip
     resolved = resolve_home(home)
     _registry(resolved)
-    executable = shutil.which("honeyjar") or str(Path(sys.argv[0]).resolve())
+    tool = monitor.find_tool(Path.home().resolve(), os.environ)
+    if tool.path is None:
+        raise _fail(f"the launchd agent needs honeyjar installed as a tool: {tool.problem}. "
+                    f"{monitor.TOOL_INSTALL}")  # fmt: skip
+    executable = str(tool.path)
     plan = monitor.plan_install(
         resolved, monitor.LAYOUT, os.getuid(), os.getgid(), executable,
         resolved if home is not None else None, shell=monitor.shell_path,
@@ -752,6 +756,12 @@ def monitor_install(home: HomeOption = None, apply: MonitorApply = False) -> Non
     for path, digest in monitor.hashes(plan).items():
         console.print(f"  {_shown(path, resolved)}  sha256 {digest[:16]}", markup=False,
                       highlight=False)  # fmt: skip
+    console.print(
+        f"  The notification agent runs {_shown(tool.path, Path.home().resolve())}. After "
+        "upgrading honeyjar, reinstall that tool.",
+        markup=False,
+        highlight=False,
+    )
     console.print(Text("\nRoot files the steps create", style="bold"))
     layout = monitor.LAYOUT
     for path in (layout.plist(monitor.ESLOGGER_LABEL), layout.plist(monitor.FILTER_LABEL),

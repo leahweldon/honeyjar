@@ -55,6 +55,8 @@ def sandbox_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.M
     monkeypatch.setenv("HOME", str(sandbox))
     monkeypatch.setenv("USERPROFILE", str(sandbox))
     monkeypatch.delenv("HONEYJAR_HOME", raising=False)
+    for name in ("UV_TOOL_BIN_DIR", "PIPX_BIN_DIR", "XDG_BIN_HOME"):  # where tools are found
+        monkeypatch.delenv(name, raising=False)
     return sandbox
 
 
