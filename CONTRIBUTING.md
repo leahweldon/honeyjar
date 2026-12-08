@@ -56,6 +56,31 @@ Use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`,
 `fix:`, `docs:`, `test:`, `ci:`, `chore:`, `refactor:`. Keep commits small and
 focused.
 
+## Releasing
+
+Publishing a GitHub release runs `.github/workflows/release.yml`:
+
+1. lint, type check and tests on Ubuntu and macOS, Python 3.12 and 3.13;
+2. `uv build`, `twine check --strict`, and a check that the tag matches the
+   project version and that the sdist holds no tests, docs or CI files;
+3. publish to TestPyPI (environment `testpypi`);
+4. a smoke test: a fresh venv installs honeyjar from TestPyPI (its
+   dependencies come from PyPI, pinned by hash from `uv.lock`), then runs
+   `honeyjar --version` and `honeyjar scan --home` on the fixture home;
+5. publish to PyPI (environment `pypi`), skipped for a pre-release;
+6. build provenance attestations, and the sdist and wheel attached to the
+   release.
+
+Both indexes use trusted publishing (OIDC) with attestations; no API tokens
+are stored anywhere. To release:
+
+1. Set `version` in `pyproject.toml`, run `uv lock`, and add a section to
+   `CHANGELOG.md`. Merge to `main`.
+2. Optionally rehearse with a pre-release (for example `v1.1.0rc1`, with
+   that version in `pyproject.toml`): it goes to TestPyPI only.
+3. Draft a release on GitHub with a new tag `v<version>` on `main`, paste
+   the changelog section, and publish it.
+
 ## Security issues
 
 Do not open public issues for vulnerabilities. See [SECURITY.md](SECURITY.md).

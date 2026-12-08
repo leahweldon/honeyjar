@@ -1,0 +1,223 @@
+name: Release
+
+# Publishing a GitHub release builds, checks and tests the package, publishes it
+# to TestPyPI, smoke-tests that upload, then publishes to PyPI and attaches the
+# files to the release. A pre-release stops after the TestPyPI smoke test.
+# PyPI and TestPyPI use trusted publishing (OIDC): no tokens are stored.
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.release.tag_name }}
+
+jobs:
+  test:
+    name: test / ${{ matrix.os }} / py${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: false
+
+      - name: Install
+        run: uv sync --locked
+
+      - name: Lint and type check
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+          uv run mypy
+
+      - name: Test
+        run: uv run pytest
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: false
+
+      - name: Tag matches the project version
+        run: |
+          version="$(uv version --short)"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::release tag $TAG does not match project version $version (expected v$version)"
+            exit 1
+          fi
+
+      - name: Build sdist and wheel
+        run: uv build --no-sources --clear --out-dir dist
+
+      - name: Check the distributions
+        run: |
+          uvx twine@7.0.0 check --strict dist/*
+          ls dist
+          test "$(ls dist | wc -l)" -eq 2
+          # The sdist ships the package only: no tests, fixtures, docs or CI files.
+          if tar tzf dist/*.tar.gz | grep -E '/(tests|docs|scripts|\.github)/'; then
+            echo "::error::unexpected files in the sdist"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish-testpypi:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/honeyjar/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/
+          attestations: true
+
+  smoke-test:
+    name: smoke test / ${{ matrix.os }} / py${{ matrix.python-version }}
+    needs: publish-testpypi
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.13"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Install from TestPyPI in a fresh venv
+        env:
+          PYTHON: ${{ matrix.python-version }}
+        run: |
+          version="${TAG#v}"
+          venv="$RUNNER_TEMP/smoke"
+          uv venv --python "$PYTHON" "$venv"
+          # Dependencies come from PyPI, pinned by hash from uv.lock; only honeyjar
+          # itself comes from TestPyPI, where anyone can upload any name.
+          uv export --locked --no-dev --no-emit-project --format requirements.txt \
+            > "$RUNNER_TEMP/requirements.txt"
+          uv pip install --python "$venv/bin/python" --require-hashes \
+            -r "$RUNNER_TEMP/requirements.txt"
+          # TestPyPI's index can take a few minutes to show a new upload.
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if uv pip install --python "$venv/bin/python" --no-deps --no-cache \
+                --index-url https://test.pypi.org/simple/ "honeyjar==$version"; then
+              exit 0
+            fi
+            echo "attempt $attempt: honeyjar $version is not on TestPyPI yet"
+            sleep 30
+          done
+          exit 1
+
+      - name: Run honeyjar --version and a scan of the fixture home
+        run: |
+          version="${TAG#v}"
+          honeyjar="$RUNNER_TEMP/smoke/bin/honeyjar"
+          cd "$RUNNER_TEMP"
+          "$honeyjar" --version | tee version.txt
+          grep -qx "honeyjar $version" version.txt
+          cp -R "$GITHUB_WORKSPACE/tests/fixtures/fake_home" fake_home
+          chmod -R go-rwx fake_home
+          # The fixture holds critical (fake) findings, so scan exits 1.
+          code=0
+          "$honeyjar" scan --home fake_home || code=$?
+          test "$code" -eq 1
+
+  publish-pypi:
+    needs: smoke-test
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/honeyjar/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          attestations: true
+
+  github-release:
+    needs: publish-pypi
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - name: Attach the files to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY"
