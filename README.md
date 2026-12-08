@@ -686,7 +686,7 @@ must ignore a user-level cutoff, use `exclude-newer = false`.
 
 ## Plan
 
-1. **Foundations:** CLI skeleton, fixtures, redaction, CI, docs.
+1. **Foundations:** CLI skeleton, fixtures, redaction, CI, docs. *(done)*
 2. **Scan:** detectors for each credential location, redacted findings. *(done)*
 3. **Report:** scoring, snapshots, before/after, HTML and Markdown output. *(done)*
 4. **Harden:** permissions, package-manager settings and shell history with dry run, encrypted backups and undo; the vault, `exec`, and migrations of plaintext tokens into the OS keychain. *(done)*
