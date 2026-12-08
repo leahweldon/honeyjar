@@ -678,6 +678,8 @@ Live monitoring works on macOS 26.6.2: a `cat` of the token decoy raised a
 notification within about a second, naming the process, its signing ID
 and its parent shell.
 
+<img alt="Three macOS notifications titled 'honeyjar: decoy credential touched', each saying token-file:~/.config/release-bot/token was read by cat, with its pid and the signing ID com.apple.cat, and 'Rotate your real credentials.'" src="docs/images/tripwire-notification.png" width="420">
+
 - **No lost alerts:** reads made while the agent was stopped are alerted
   when it starts, from the filter's log.
 - **Background activity:** installing shows a macOS notice like "App
