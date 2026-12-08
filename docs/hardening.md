@@ -265,8 +265,8 @@ kept.
 ### 4. Moving secrets into the vault
 
 These actions take literal tokens out of files and put them in the
-[vault](../README.md#vault) (the OS keychain, service `honeyjar`). Run the
-commands that need a token with [`honeyjar exec`](../README.md#exec), which
+[vault](commands.md#vault) (the OS keychain, service `honeyjar`). Run the
+commands that need a token with [`honeyjar exec`](commands.md#exec), which
 sets it in that command's environment only.
 
 Every migration follows the same order:
