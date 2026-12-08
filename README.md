@@ -674,12 +674,22 @@ alerts. honeyjar never runs `sudo` or `launchctl` itself. `monitor status`
 explains launchd's exit codes in plain words and shows how old the
 filter's counts are.
 
-On macOS 26.6.2, Full Disk Access for `/usr/bin/eslogger` worked, both
-daemons ran, and reading a decoy registered in the filter. During normal
-desktop use that was about 190 events a second, with eslogger at about
-0.1% CPU and 4.5 MB and the filter at about 0.0% CPU and 12 MB. The
-design, permissions, privacy, overhead, and what is still unverified are
-in [docs/tripwire.md](docs/tripwire.md#macos-tripwire-monitor-endpoint-security-live).
+Live monitoring works on macOS 26.6.2: a `cat` of the token decoy raised a
+notification within about a second, naming the process, its signing ID
+and its parent shell.
+
+- **No lost alerts:** reads made while the agent was stopped are alerted
+  when it starts, from the filter's log.
+- **Background activity:** installing shows a macOS notice like "App
+  Background Activity: honeyjar can run in the background". That is the
+  launchd jobs, and it is expected; switching honeyjar off in System
+  Settings > General > Login Items & Extensions stops live monitoring.
+- **Cost:** during normal desktop use, about 190 events a second, with
+  eslogger at about 0.1% CPU and 4.5 MB and the filter at about 0.0% CPU
+  and 12 MB.
+
+The design, permissions, privacy, overhead, and what is still unverified
+are in [docs/tripwire.md](docs/tripwire.md#macos-tripwire-monitor-endpoint-security-live).
 
 `tripwire test` runs a harmless simulated worm: a child Python process that
 reads the watched decoys and prints only counts (no network, no writes),
@@ -726,7 +736,7 @@ must ignore a user-level cutoff, use `exclude-newer = false`.
 3. **Report:** scoring, snapshots, before/after, HTML and Markdown output. *(done)*
 4. **Harden:** permissions, package-manager settings and shell history with dry run, encrypted backups and undo; the vault, `exec`, and migrations of plaintext tokens into the OS keychain. *(done)*
 5. **Tripwire:** decoy credentials with local read alerts: inotify on Linux, access-time checks on macOS, bring-your-own canary tokens. *(done)*
-   - **5b. macOS live monitoring:** Endpoint Security through `eslogger`, with the reading process identified. *(in progress: daemons and Full Disk Access work on macOS 26.6.2; notification agent being re-tested as a tool install)*
+   - **5b. macOS live monitoring:** Endpoint Security through `eslogger`, with the reading process identified. *(done: works on macOS 26.6.2)*
 
 ## Development
 

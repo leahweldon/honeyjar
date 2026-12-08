@@ -286,6 +286,12 @@ Steps 5, 7 and 8 stop the job first if it is loaded, so running all the
 steps again (after upgrading honeyjar, for example) restarts everything
 with the new files.
 
+macOS announces new launchd jobs: expect a notice like "App Background
+Activity: honeyjar can run in the background". That is these jobs, and it
+is expected. They are listed in System Settings > General > Login Items &
+Extensions under "Allow in the Background"; switching honeyjar off there
+stops live monitoring.
+
 The filter needs Apple's Command Line Tools for `/usr/bin/python3`; without
 them `install` stops and says to run `xcode-select --install`.
 
@@ -381,9 +387,13 @@ honeyjar tripwire monitor status   # "N events read" grows with the stream
   decoy yourself (`cat ~/.config/release-bot/token > /dev/null`) and looking
   at `tripwire status`.
 - eslogger is notify-only: it reports a read, it cannot block it.
-- Reads while the daemons or the agent are stopped: the daemons'
-  `events.jsonl` keeps the lines while the agent is down, and the agent
-  alerts when it comes back; nothing records reads while eslogger is down.
+- Reads while the daemons or the agent are stopped: the filter keeps
+  writing `events.jsonl` while the agent is down, and the agent alerts for
+  those reads when it starts (seen on a real Mac: two reads made while the
+  agent could not start were alerted once it did). Only the current log
+  and one rotated 1 MiB file are kept, so a very long outage with many
+  decoy events can lose the oldest. Nothing records reads while eslogger
+  or the filter is down.
 - Malware with root can stop the daemons, delete the log, or read files in
   ways it chooses; see the threat model below.
 - One user: the daemons are installed for the user who ran `install`.
@@ -401,14 +411,26 @@ printed steps by hand showed:
 - the cost under [Overhead](#macos-tripwire-monitor-endpoint-security-live)
   above;
 - the first agent, run from a checkout's `.venv` in `~/Desktop`, could not
-  start (exit 126). That led to the tool-install requirement above.
+  start (exit 126). That led to the tool-install requirement above;
+- with honeyjar installed as a tool, the agent runs and alerts end to end:
+  a notification within about a second of `cat` reading the token decoy
+  ("token-file:~/.config/release-bot/token was read by cat (pid 90494,
+  com.apple.cat). Rotate your real credentials."), and in the alert log
+  the access type, executable, signing ID, parent (`/bin/zsh`) and
+  responsible process, so eslogger's JSON on macOS 26 matches what the
+  parser expects for these fields;
+- `monitor status` reported every check ok, with the heartbeat "updated 0s
+  ago" right after a read;
+- the two earlier reads, made while the agent could not start, were
+  alerted when it started: no alert was lost;
+- installing showed the "App Background Activity" notice described under
+  Installing.
 
 Still unverified:
 
-- the agent's alerts end to end with the tool install, and so the exact
-  JSON eslogger prints on macOS 26 (field names follow Apple's header and a
-  third-party model; `time` format and `signing_id` for unsigned code are
-  guesses the parser tolerates);
+- `signing_id` and `team_id` for unsigned or ad-hoc signed code, and
+  events other than `open` (copies, links, moves and deletes) on a real
+  Mac;
 - the owner and mode launchd gives `eslogger.log`, and the wording of
   eslogger's errors.
 
